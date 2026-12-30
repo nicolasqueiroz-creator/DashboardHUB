@@ -2350,6 +2350,51 @@ def buscar_metricas_pacotes_por_at(curl_auth, at):
     }
 
 
+
+def diagnosticar_pacotes_at(curl_auth, at):
+    """Diagnóstico do horário de baixa de uma AT. Devolve só contagens e NOMES de campos (nada pessoal)."""
+    base_url = base_url_do_curl(curl_auth)
+    _, headers, _ = parse_curl(curl_auth)
+    pacotes, count = [], 200
+    for pagina in range(1, 50):
+        url = f"{base_url}/spx_delivery/admin/assignment/assignment_task/detail/order/search?pageno={pagina}&count={count}&assignment_task_id={at}"
+        lote = extrair_lista_pacotes(get_com_retry(url, headers, timeout=15, tentativas=2).json())
+        if not lote:
+            break
+        pacotes.extend(lote)
+        if len(lote) < count:
+            break
+
+    entregues = com_horario = 0
+    campos_usados, campos_preenchidos, status_vistos = {}, {}, {}
+    for pacote in pacotes:
+        status = extrair_status_pacote(pacote)
+        rotulo = str(status[0]) if status else "?"
+        status_vistos[rotulo] = status_vistos.get(rotulo, 0) + 1
+        if not status_pacote_eh_entregue(status):
+            continue
+        entregues += 1
+        epoch, campo = extrair_horario_baixa(pacote)
+        if epoch:
+            com_horario += 1
+            campos_usados[campo] = campos_usados.get(campo, 0) + 1
+        if isinstance(pacote, dict):
+            for chave, valor in pacote.items():
+                if "time" in str(chave).lower() and _para_epoch(valor):
+                    campos_preenchidos[str(chave)] = campos_preenchidos.get(str(chave), 0) + 1
+
+    def _texto(contagem):
+        return ", ".join(f"{k} ×{v}" for k, v in sorted(contagem.items(), key=lambda kv: -kv[1])) or "-"
+
+    return {
+        "AT": at, "Pacotes": len(pacotes), "Entregues": entregues,
+        "Entregues com horário": com_horario, "Entregues sem horário": entregues - com_horario,
+        "Campo usado": _texto(campos_usados),
+        "Campos de horário preenchidos (entregues)": _texto(campos_preenchidos),
+        "Status dos pacotes": _texto(status_vistos),
+    }
+
+
 def buscar_metricas_em_lote(curl_auth, mapa_v2, max_workers=20):
     total_ats = len(mapa_v2)
     if total_ats == 0:
@@ -4224,7 +4269,7 @@ def render_status_atualizacao_automatica(hub, compacto=False):
     """)
 
 
-def render_painel_saude_sistema(hub):
+def render_painel_saude_sistema(hub, local="dash"):
     if not usuario_logado_eh_gestao():
         return
 
@@ -4272,6 +4317,36 @@ def render_painel_saude_sistema(hub):
                 st.table(linhas)
         else:
             st.info("Ainda não há histórico de atualizações para este hub.")
+
+        st.markdown("##### 🔎 Diagnóstico do horário de baixa")
+        rotas_hub = st.session_state.get("rotas_por_hub", {}).get(hub, []) or []
+        sem_horario = [r["AT"] for r in rotas_hub if int(r.get("Entregues") or 0) > 0 and not int(r.get("Última Baixa") or 0)]
+        com_horario_ats = [r["AT"] for r in rotas_hub if int(r.get("Última Baixa") or 0)]
+        st.caption(f"{len(com_horario_ats)} rota(s) com horário de baixa guardado e {len(sem_horario)} com entregas mas sem horário. "
+                   "Se a atualização foi feita antes desta versão, rode **Atualizar** de novo antes de diagnosticar.")
+        todas_ats = [r["AT"] for r in rotas_hub]
+        padrao = (sem_horario[:3] + com_horario_ats[:2]) if rotas_hub else []
+        escolhidas = st.multiselect("ATs para diagnosticar (até 12)", todas_ats, default=padrao, max_selections=12, key=f"diag_ats_{hub}_{local}")
+        if st.button("Rodar diagnóstico", key=f"diag_btn_{hub}_{local}", disabled=not escolhidas or not list_ok):
+            resultados, falhas = [], {}
+            with st.spinner("Consultando os pacotes das ATs escolhidas..."):
+                with ThreadPoolExecutor(max_workers=4) as executor:
+                    futuros = {executor.submit(diagnosticar_pacotes_at, cfg.get("bash_list", ""), at): at for at in escolhidas}
+                    for futuro in as_completed(futuros):
+                        try:
+                            resultados.append(futuro.result())
+                        except Exception as e:
+                            falhas[futuros[futuro]] = str(e)
+            st.session_state[f"diag_res_{hub}"] = (sorted(resultados, key=lambda r: r["AT"]), falhas)
+        if st.session_state.get(f"diag_res_{hub}"):
+            resultados, falhas = st.session_state[f"diag_res_{hub}"]
+            if resultados:
+                if pd is not None:
+                    st.dataframe(pd.DataFrame(resultados), use_container_width=True, hide_index=True)
+                else:
+                    st.table(resultados)
+            for at, erro in falhas.items():
+                st.error(f"{at}: {erro}")
 
 
 def _executar_tick_automatico(hub):
@@ -4470,7 +4545,7 @@ def render_configuracao_hub(hub):
         st.caption("✅ Preferência de atualização automática salva imediatamente.")
 
     render_status_atualizacao_automatica(hub)
-    render_painel_saude_sistema(hub)
+    render_painel_saude_sistema(hub, local="config")
 
     col_a, col_c, col_b = st.columns([1, 1, 2])
     with col_a:
