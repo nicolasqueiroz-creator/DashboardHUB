@@ -2277,6 +2277,31 @@ def _para_epoch(valor):
     return 0
 
 
+# Comparação por palavra inteira: "assigned_time" NÃO pode casar com "sign" (era o bug da versão anterior).
+_PALAVRAS_BAIXA = {"deliver", "delivered", "delivery", "complete", "completed", "finish", "finished",
+                   "pod", "sign", "signed", "signature"}
+_PALAVRAS_TEMPO = {"time", "at", "date", "ts", "timestamp"}
+
+
+def _palavras_da_chave(chave):
+    """'deliveredTime' / 'delivered_time' -> {'delivered', 'time'}"""
+    texto = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", str(chave))
+    return {p for p in re.split(r"[^a-z0-9]+", texto.lower()) if p}
+
+
+def campos_com_cara_de_horario(pacote, agora_epoch=None, janela_dias=3):
+    """Nomes dos campos do pacote cujo valor parece um horário recente (qualquer nome, para o diagnóstico)."""
+    if not isinstance(pacote, dict):
+        return []
+    agora_epoch = agora_epoch or int(time.time())
+    achados = []
+    for chave, valor in pacote.items():
+        epoch = _para_epoch(valor)
+        if epoch and agora_epoch - janela_dias * 86400 <= epoch <= agora_epoch + 86400:
+            achados.append(str(chave))
+    return achados
+
+
 def extrair_horario_baixa(pacote):
     """Retorna (epoch, nome_do_campo) do horário da baixa do pacote; (0, "") se a API não trouxe."""
     if not isinstance(pacote, dict):
@@ -2286,8 +2311,8 @@ def extrair_horario_baixa(pacote):
         if epoch:
             return epoch, chave
     for chave, valor in pacote.items():
-        nome = normalizar_status_pacote(chave)
-        if "time" in nome and any(p in nome for p in ("deliver", "complete", "finish", "sign", "pod")):
+        palavras = _palavras_da_chave(chave)
+        if palavras & _PALAVRAS_BAIXA and palavras & _PALAVRAS_TEMPO:
             epoch = _para_epoch(valor)
             if epoch:
                 return epoch, str(chave)
@@ -2316,7 +2341,7 @@ def buscar_metricas_pacotes_por_at(curl_auth, at):
             status = extrair_status_pacote(pacote)
             total += 1
             if not campos_tempo and isinstance(pacote, dict):
-                campos_tempo = [str(k) for k in pacote if "time" in str(k).lower()][:12]
+                campos_tempo = campos_com_cara_de_horario(pacote)[:12] or [str(k) for k in pacote if "time" in str(k).lower()][:12]
             if status_pacote_eh_entregue(status):
                 entregues += 1
                 epoch_baixa, campo = extrair_horario_baixa(pacote)
@@ -2378,10 +2403,8 @@ def diagnosticar_pacotes_at(curl_auth, at):
         if epoch:
             com_horario += 1
             campos_usados[campo] = campos_usados.get(campo, 0) + 1
-        if isinstance(pacote, dict):
-            for chave, valor in pacote.items():
-                if "time" in str(chave).lower() and _para_epoch(valor):
-                    campos_preenchidos[str(chave)] = campos_preenchidos.get(str(chave), 0) + 1
+        for chave in campos_com_cara_de_horario(pacote):
+            campos_preenchidos[chave] = campos_preenchidos.get(chave, 0) + 1
 
     def _texto(contagem):
         return ", ".join(f"{k} ×{v}" for k, v in sorted(contagem.items(), key=lambda kv: -kv[1])) or "-"
@@ -2390,7 +2413,7 @@ def diagnosticar_pacotes_at(curl_auth, at):
         "AT": at, "Pacotes": len(pacotes), "Entregues": entregues,
         "Entregues com horário": com_horario, "Entregues sem horário": entregues - com_horario,
         "Campo usado": _texto(campos_usados),
-        "Campos de horário preenchidos (entregues)": _texto(campos_preenchidos),
+        "Campos com horário nos entregues": _texto(campos_preenchidos),
         "Status dos pacotes": _texto(status_vistos),
     }
 
