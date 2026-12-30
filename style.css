@@ -1596,3 +1596,7 @@ div[data-testid="stDialog"] [role="dialog"] { background: var(--solid); border: 
 :root:has(.tema-escuro-marker) [data-testid="stDialog"] [data-testid="stCaptionContainer"] * { color: var(--text-faint) !important; }
 :root:has(.tema-escuro-marker) [data-testid="stDialog"] [data-testid="stCaptionContainer"] code { background: var(--surface-2); color: var(--text) !important; }
 :root:has(.tema-escuro-marker) [data-testid="stDialog"] button[aria-label="Close"] svg { fill: var(--text) !important; }
+
+/* métricas nativas: fonte menor e sem cortar textos como "Indisponível" */
+[data-testid="stMetricValue"] { font-size: 1.55rem !important; }
+[data-testid="stMetricValue"] * { white-space: normal !important; overflow: visible !important; text-overflow: clip !important; }
