@@ -2289,6 +2289,9 @@ def _palavras_da_chave(chave):
     return {p for p in re.split(r"[^a-z0-9]+", texto.lower()) if p}
 
 
+_PALAVRAS_LOCAL = {"lat", "lng", "lon", "long", "latitude", "longitude", "coord", "coords", "coordinate", "coordinates", "geo", "location"}
+
+
 def campos_com_cara_de_horario(pacote, agora_epoch=None, janela_dias=3):
     """Nomes dos campos do pacote cujo valor parece um horário recente (qualquer nome, para o diagnóstico)."""
     if not isinstance(pacote, dict):
@@ -2391,8 +2394,12 @@ def diagnosticar_pacotes_at(curl_auth, at):
             break
 
     entregues = com_horario = 0
-    campos_usados, campos_preenchidos, status_vistos = {}, {}, {}
+    campos_usados, campos_preenchidos, status_vistos, campos_local = {}, {}, {}, {}
     for pacote in pacotes:
+        if isinstance(pacote, dict):
+            for chave in pacote:
+                if _palavras_da_chave(chave) & _PALAVRAS_LOCAL or any(t in str(chave).lower() for t in ("latitude", "longitude", "coord")):
+                    campos_local[str(chave)] = campos_local.get(str(chave), 0) + 1
         status = extrair_status_pacote(pacote)
         rotulo = str(status[0]) if status else "?"
         status_vistos[rotulo] = status_vistos.get(rotulo, 0) + 1
@@ -2415,6 +2422,7 @@ def diagnosticar_pacotes_at(curl_auth, at):
         "Campo usado": _texto(campos_usados),
         "Campos com horário nos entregues": _texto(campos_preenchidos),
         "Status dos pacotes": _texto(status_vistos),
+        "Campos de localização (só nomes)": _texto(campos_local),
     }
 
 
@@ -3340,7 +3348,6 @@ def detalhes_at(rota):
 
     itens = [
         _linha_tempo_item("Rota atribuída", _escapar_html(str(rota.get("Hora Atribuição", "-")))),
-        _linha_tempo_item("Rota bipada", _escapar_html(str(rota.get("Hora Bipada", "-")))),
         _linha_tempo_item("Primeira baixa", _hm(ind["primeira_baixa"])),
     ]
     if ind["ultima_baixa"]:
