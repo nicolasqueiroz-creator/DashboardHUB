@@ -8,6 +8,7 @@ import math
 import base64
 import json
 import hmac
+from html import escape as _escapar_html
 import logging
 import secrets as _secrets
 import requests
@@ -416,8 +417,22 @@ def img_base64(path):
     return ""
 
 
-if CSS_PATH.exists():
-    html(f"<style>{CSS_PATH.read_text(encoding='utf-8')}</style>")
+@st.cache_data(show_spinner=False)
+def _texto_css(mtime):
+    return CSS_PATH.read_text(encoding="utf-8")
+
+
+def aplicar_estilos():
+    """Injeta o style.css (único lugar de estilos do app logado). Recarrega se o arquivo mudar."""
+    try:
+        if CSS_PATH.exists():
+            st.markdown(f"<style>{_texto_css(CSS_PATH.stat().st_mtime)}</style>", unsafe_allow_html=True)
+        else:
+            registrar_aviso("Visual", "style.css não encontrado: o app aparece sem estilo.", nivel="aviso",
+                            dica="Coloque o style.css na mesma pasta do app.py.")
+    except Exception as e:
+        registrar_aviso("Visual", f"Não consegui carregar o style.css: {e}", nivel="aviso")
+
 
 logo64 = img_base64(LOGO_PATH)
 
@@ -3020,157 +3035,6 @@ nome_sidebar = str(st.session_state.get("usuario_nome", "Usuário")).replace("<"
 perfil_sidebar = str(st.session_state.get("perfil", "")).upper().replace("<", "").replace(">", "")
 hub_sidebar = str(st.session_state.get("hub_permitido", "")).replace("<", "").replace(">", "")
 
-sidebar_css = """
-<style>
-[data-testid="stSidebar"], [data-testid="collapsedControl"] {display: none !important;}
-.fixed-sidebar {position: fixed; left: 0; top: 0; width: 285px; height: 100vh; background: linear-gradient(180deg, #ff5a00 0%, #f0442d 100%); z-index: 999999; padding: 32px 18px; box-sizing: border-box; box-shadow: 4px 0 25px rgba(0,0,0,0.14); overflow:hidden;}
-.fixed-sidebar img {width: 225px; display: block; margin: 0 auto 42px auto; filter: brightness(0) invert(1);}
-.fixed-menu-btn {display: flex; align-items: center; gap: 12px; width: 100%; color: white !important; padding: 18px 20px; border-radius: 16px; font-weight: 900; margin-bottom: 14px; text-decoration: none !important; font-size: 18px; box-sizing: border-box;}
-.fixed-menu-btn.active {background: white; color: #ee4d2d !important;}
-.fixed-menu-btn:hover {background: rgba(255,255,255,0.24); text-decoration: none !important;}
-.theme-sidebar-title {color: rgba(255,255,255,0.78); font-size: 12px; font-weight: 900; text-transform: uppercase; margin: 30px 0 10px 8px;}
-.theme-btn {background: rgba(255,255,255,0.18) !important;}
-.fixed-footer {position: absolute; bottom: 28px; left: 18px; right: 18px; padding: 22px; border-radius: 18px; background: rgba(255,255,255,0.18); color: white; font-weight: 900; font-size: 16px; word-break: break-word;}
-.block-container {padding-left: 320px !important; padding-top: 2.5rem !important;}
-.hub-list-card {position: relative; display: grid; grid-template-columns: 190px minmax(110px,1fr) minmax(110px,1fr) minmax(110px,1fr) minmax(110px,1fr) 170px; align-items: center; gap: 18px; background: white; border-radius: 14px; padding: 24px 22px; margin-bottom: 14px; box-shadow: 0 10px 30px rgba(15,23,42,0.07); border: 1px solid #eef1f5; transition: all .25s ease; min-height: 120px; overflow: hidden;}
-.hub-list-card:hover {border: 1.5px solid #ee4d2d; transform: translateY(-2px); box-shadow: 0 18px 40px rgba(238,77,45,0.12);}
-.hub-list-card .open-hover {opacity: 0; transform: translateY(8px); transition: all .25s ease; pointer-events: none;}
-.hub-list-card:hover .open-hover {opacity: 1; transform: translateY(0); pointer-events: auto;}
-.hub-list-name {color: #ee4d2d; font-size: 30px; font-weight: 900;}
-.hub-list-icon {width: 56px; height: 56px; border-radius: 50%; background: #fff0ea; display: flex; align-items: center; justify-content: center; font-size: 26px; margin-top: 18px;}
-.hub-metric-label {font-weight: 700; color: #0f172a; font-size: 15px;}
-.hub-metric-value {font-size: 22px; font-weight: 900; color: #020617; margin-top: 8px;}
-.hub-metric-sub {font-size: 14px; color: #475569;}
-.hub-open-btn {background: linear-gradient(90deg, #ff5a00, #ee4d2d); color: white !important; padding: 12px 14px; border-radius: 12px; font-weight: 900; text-align: center; text-decoration: none !important; display: block; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; font-size: 13px; width: 150px; max-width: 150px; box-sizing: border-box;}
-.status-list {background:#d9fbe6; color:#07883d; padding:10px 18px; border-radius:999px; font-weight:900; text-align:center;}
-.hub-card-extra-info {margin-top: 12px; display: grid; gap: 7px;}
-.hub-card-info-line {font-size: 12px; font-weight: 800; color: #475569; line-height: 1.25; white-space: nowrap;}
-.hub-card-info-line strong {color: #0f172a; font-weight: 950;}
-.hub-card-info-warning {color: #ee4d2d !important;}
-.last-update-home {text-align:center; margin-top:28px; color:#64748b; font-size:15px;}
-.title {font-size: 34px; line-height: 1.15; margin-bottom: 12px; font-weight: 950;}
-.subtitle {font-size: 16px; color: #334155;}
-.section-title {font-size: 22px; font-weight: 950; margin: 30px 0 14px 0;}
-.dashboard-box {margin: 34px 0 18px 0 !important; padding: 30px 28px !important; border-radius: 18px !important; background: #ffffff; border: 1px solid #e2e8f0; box-shadow: 0 10px 28px rgba(15,23,42,0.06);}
-.dashboard-hub {font-size: 34px; font-weight: 950; color: #0f172a;}
-.status {display: inline-flex; align-items: center; justify-content: center; min-width: 74px; height: 32px; padding: 0 16px; border-radius: 999px; background: #d9fbe6; color: #07883d; font-size: 13px; font-weight: 950;}
-.last-update {font-size: 14px; color: #475569; font-weight: 800;}
-.metric {min-height: 100px !important; padding: 22px 26px !important; border-radius: 16px !important; margin-bottom: 16px !important; background: #ffffff; border: 1px solid #e2e8f0; display: flex; align-items: center; gap: 20px; box-shadow: 0 8px 22px rgba(15,23,42,0.05);}
-.metric.second {min-height: 100px !important;}
-.circle {width: 58px; height: 58px; border-radius: 50%; display: flex; align-items: center; justify-content: center; font-size: 28px; flex: 0 0 58px;}
-.circle.orange {background:#fff0ea;} .circle.green {background:#d9fbe6;} .circle.yellow {background:#fff7ed;} .circle.purple {background:#f3e8ff;} .circle.blue {background:#dbeafe;}
-.metric-title {font-size: 15px; font-weight: 900; color: #0f172a; margin-bottom: 8px;}
-.metric-value {font-size: 28px; font-weight: 950; color: #020617; line-height: 1;}
-.progress-card {min-height: 112px !important; padding: 22px 26px !important; border-radius: 16px !important; margin-top: 2px !important; margin-bottom: 22px !important; background: #ffffff; border: 1px solid #e2e8f0; box-shadow: 0 8px 22px rgba(15,23,42,0.05);}
-.progress-title {font-size: 16px; font-weight: 950; color: #0f172a; margin-bottom: 18px;}
-.progress-bg {width: 100%; height: 16px; background: #e5e7eb; border-radius: 999px; overflow: hidden;}
-.fill {height: 100%; border-radius: 999px;} .fill.red {background: linear-gradient(90deg,#ef233c,#ff4058);} .fill.green-bar {background: linear-gradient(90deg,#22c55e,#16a34a);} .fill.orange-bar {background: linear-gradient(90deg,#ffb000,#ff5a00);} .fill.blue-bar {background: linear-gradient(90deg,#0066ff,#2f7dff);}
-.progress-info {display:flex; justify-content:space-between; gap:12px; margin-top:14px; font-size:14px; font-weight:850; color:#0f172a;}
-.ats-header-cell {min-height: 50px; display: flex; align-items: center; background: #ffffff; border-radius: 14px; padding: 0 16px; color: #0f172a; font-size: 15px; font-weight: 950; box-sizing: border-box; white-space: nowrap; margin-top: 4px !important;}
-.ats-header-cell.center {justify-content: center;}
-.ats-cell {width: 100%; min-height: 50px; display: flex; align-items: center; font-size: 14px; font-weight: 800; padding: 0 16px !important; border-radius: 12px !important; background: #ffffff; border: 1px solid #eef2f7; box-shadow: 0 3px 10px rgba(15,23,42,0.035); margin-bottom: 8px !important; box-sizing: border-box;}
-div[data-testid="stButton"] button, div.stButton > button, button[kind="primary"], button[kind="secondary"] {background: linear-gradient(90deg, #ff5a00, #ee4d2d) !important; background-color: #ee4d2d !important; color: #ffffff !important; border: none !important; border-radius: 12px !important; font-weight: 900 !important; min-height: 42px !important; padding: 10px 14px !important; max-width: 190px !important; width: 100% !important; white-space: nowrap !important; overflow: hidden !important; text-overflow: ellipsis !important; box-sizing: border-box !important;}
-div[data-testid="stButton"] button *, div.stButton > button *, button[kind="primary"] *, button[kind="secondary"] * {color: #ffffff !important; fill: #ffffff !important; white-space: nowrap !important; overflow: hidden !important; text-overflow: ellipsis !important;}
-.wpp-button {display: flex !important; align-items:center; justify-content:center; width: 100% !important; max-width: 100% !important; min-width: 0 !important; height:50px; background: #25D366 !important; color: #ffffff !important; padding: 10px 12px; border-radius: 12px; font-weight: 900; text-align: center; text-decoration: none !important; white-space: nowrap; overflow: hidden; text-overflow: ellipsis; box-sizing: border-box; margin-bottom:8px;}
-.sem-contato {display: block; color: #94a3b8; font-size: 12px; font-weight: 800; text-align: center;}
-.route-progress {width: 100%; min-width: 130px;} .route-progress-top {display: flex; align-items: center; justify-content: space-between; gap: 8px; font-size: 12px; margin-bottom: 6px; color: #0f172a;} .route-progress-top b {color: #0066ff; font-size: 14px;} .route-progress-top span {color: #64748b; font-size: 11px; white-space: nowrap;} .route-progress-bg {width: 100%; height: 8px; background: #e5e7eb; border-radius: 999px; overflow: hidden;} .route-progress-fill {height: 100%; background: linear-gradient(90deg, #22c55e, #16a34a); border-radius: 999px;} .expected-progress .route-progress-fill {background: linear-gradient(90deg, #ffb000, #ff5a00);} .expected-empty {display: block; text-align: center; font-weight: 900; color: #94a3b8;}
-.at-code {white-space: nowrap !important; overflow: hidden !important; text-overflow: ellipsis !important;} .progress-cell, .expected-progress {min-width: 180px;}
-.meta-result-card {background: #ffffff; border: 1px solid #dfe5ee; border-radius: 18px; padding: 26px 28px; margin-bottom: 18px; box-shadow: 0 10px 28px rgba(15,23,42,0.06);} .meta-result-title {font-size: 24px; font-weight: 950; color: #1e293b; margin-bottom: 20px;} .meta-result-line {font-size: 18px; color: #1e293b; margin: 14px 0;} .meta-progress-bg {width: 100%; height: 26px; border-radius: 999px; background: #cbd5e1; overflow: hidden; margin: 16px 0 18px 0;} .meta-progress-fill {height: 100%; min-width: 44px; border-radius: 999px; color: #ffffff; display: flex; align-items: center; justify-content: center; font-weight: 950; font-size: 15px;} .meta-am-fill {background: #5369df;} .meta-pm-fill {background: #20c997;} .meta-consolidado-fill {background: #ff6b1a;} .meta-form-title {font-size: 28px; font-weight: 950; color: #ee4d2d; margin-bottom: 18px;} .meta-section-title {font-size: 22px; font-weight: 950; color: #1e293b; margin-top: 12px; margin-bottom: 8px;}
-@media (max-width: 1200px) {.hub-list-card {grid-template-columns: 1fr;} .hub-list-card .open-hover {opacity: 1; pointer-events: auto;}}
-@media (max-width: 768px) {
-    .fixed-sidebar {
-        position: relative !important;
-        width: 100% !important;
-        height: auto !important;
-        padding: 14px !important;
-    }
-
-    .fixed-sidebar img {
-        width: 160px !important;
-        margin: 0 auto 18px auto !important;
-    }
-
-    .fixed-menu-btn {
-        font-size: 14px !important;
-        padding: 12px 14px !important;
-        margin-bottom: 8px !important;
-    }
-
-    .fixed-footer {
-        position: relative !important;
-        bottom: auto !important;
-        left: auto !important;
-        right: auto !important;
-        margin-top: 12px !important;
-        padding: 14px !important;
-        font-size: 13px !important;
-    }
-
-    .block-container {
-        padding-left: 14px !important;
-        padding-right: 14px !important;
-        padding-top: 1rem !important;
-        max-width: 100% !important;
-    }
-
-    .dashboard-box {
-        padding: 18px !important;
-    }
-
-    .dashboard-box > div {
-        flex-direction: column !important;
-        align-items: flex-start !important;
-        gap: 12px !important;
-    }
-
-    .dashboard-hub {
-        font-size: 26px !important;
-    }
-
-    .metric,
-    .metric.second,
-    .progress-card {
-        min-height: auto !important;
-        padding: 18px !important;
-        margin-bottom: 12px !important;
-    }
-
-    .metric-value {
-        font-size: 24px !important;
-    }
-
-    .circle {
-        width: 48px !important;
-        height: 48px !important;
-        font-size: 22px !important;
-        flex: 0 0 48px !important;
-    }
-
-    div[data-testid="column"] {
-        width: 100% !important;
-        flex: 1 1 100% !important;
-    }
-
-    .ats-header-cell,
-    .ats-cell {
-        font-size: 12px !important;
-        padding: 10px !important;
-        min-height: auto !important;
-    }
-
-    .route-progress {
-        min-width: 100px !important;
-    }
-
-    .wpp-button {
-        max-width: 100% !important;
-        min-width: 0 !important;
-        font-size: 12px !important;
-    }
-}
-</style>
-"""
-
 sidebar_items = []
 sidebar_items.append('<div class="fixed-sidebar">')
 sidebar_items.append(f'<img src="data:image/png;base64,{logo64}">')
@@ -3198,25 +3062,12 @@ sidebar_items.append(f'<div class="fixed-footer">{nome_sidebar}<br><small>{perfi
 sidebar_items.append('</div>')
 sidebar_markup = "".join(sidebar_items)
 
-st.markdown(sidebar_css, unsafe_allow_html=True)
+aplicar_estilos()
 st.markdown(sidebar_markup, unsafe_allow_html=True)
 
 if st.session_state.get("tema_escuro", False):
-    html("""
-    <style>
-    .stApp {background: #0f172a !important; color: #f8fafc !important;}
-    .title, .section-title, .dashboard-hub, .metric-title, .metric-value, .progress-title, .progress-info, .progress-info span, .progress-info b, .hub-metric-label, .hub-metric-value, .subtitle, .config-title, .config-subtitle {color: #f8fafc !important;}
-    .hub-list-card, .metric, .progress-card, .dashboard-box, .ats-cell, .ats-header, .ats-header-cell, [data-testid="stVerticalBlockBorderWrapper"] {background: #1e293b !important; color: #f8fafc !important; border-color: #334155 !important; box-shadow:none !important;}
-    .progress-bg {background: #e5e7eb !important;} .progress-info {color: #f8fafc !important;}
-    .hub-metric-sub, .hub-card-info-line, .last-update-home, .last-update, .stMarkdown, p, label, span {color: inherit !important;}
-    .hub-card-info-line strong {color: #f8fafc !important;} .hub-card-info-warning {color: #ff7a45 !important;}
-    .metric-value, .hub-metric-value, div[data-testid="stMetricValue"], div[data-testid="stMetricValue"] * {color: #f8fafc !important;}
-    input, textarea, select {background: #0f172a !important; color: #f8fafc !important; border-color: #334155 !important;}
-    .stAlert {background: #1e293b !important; color: #f8fafc !important;}
-    .route-progress-top, .route-progress-top span {color: #cbd5e1 !important;} .route-progress-top b {color: #3b82f6 !important;} .route-progress-bg {background: #334155 !important;} .expected-empty {color: #cbd5e1 !important;}
-    .meta-result-card {background: #1e293b !important; border-color: #334155 !important; color: #f8fafc !important;} .meta-result-title, .meta-result-line, .meta-result-line b, .meta-section-title, .meta-form-title {color: #f8fafc !important;} .meta-progress-bg {background: #334155 !important;} .wpp-button, .wpp-button * {color: #ffffff !important;} .sem-contato {color: #cbd5e1 !important;}
-    </style>
-    """)
+    # Ativa os tokens escuros definidos em style.css (seção "TEMA ESCURO").
+    st.markdown('<div class="tema-escuro-marker"></div>', unsafe_allow_html=True)
 
 # =========================================================
 # TELAS
@@ -3584,7 +3435,6 @@ def render_dashboard_hub(hub):
     if st.button("← Voltar para Hubs", key=f"voltar_{hub}", type="primary"):
         voltar_home_botao()
     html(f'<div class="dashboard-box"><div style="display:flex;justify-content:space-between;align-items:center;"><div><span class="dashboard-hub">{hub}</span><span class="status" style="float:none;margin-left:18px;">Ativo</span></div><div class="last-update">Última atualização: {ultima_atualizacao_hub} 🔄</div></div></div>')
-    render_status_atualizacao_automatica(hub, compacto=True)
     render_painel_saude_sistema(hub)
     volume = dados["Volume"]
     entregues = dados["Entregues"]
@@ -4105,20 +3955,28 @@ def render_status_atualizacao_automatica(hub, compacto=False):
     cor = "#22c55e" if status == "Sucesso" else ("#ef4444" if status == "Falhou" else "#f59e0b")
     icone = "🟢" if ativa else "⚪"
 
+    classe = "auto-status"
+    if ativa:
+        classe += " ativa"
+    if status == "Falhou":
+        classe += " erro"
+    if compacto:
+        classe += " compacto"
+    motivo_html = f'<div class="auto-status-motivo"><b>Motivo:</b> {_escapar_html(erro)}</div>' if erro else ""
+
     html(f"""
-    <div style="border:1px solid rgba(255,255,255,.15);border-radius:16px;padding:14px 18px;
-                background:rgba(15,23,42,.50);margin:8px 0 14px 0;">
-      <div style="display:flex;justify-content:space-between;gap:16px;flex-wrap:wrap;align-items:center;">
+    <div class="{classe}">
+      <div class="auto-status-grid">
         <div><b>{icone} Atualização automática: {'ATIVA' if ativa else 'DESATIVADA'}</b>
-             <div style="opacity:.8;font-size:13px;">Intervalo: {intervalo} minutos</div></div>
+             <div class="auto-status-sub">Intervalo: {intervalo} minutos</div></div>
         <div><b>⏳ Próxima atualização</b>
-             <div style="font-size:20px;font-weight:900;">{faltam}</div>
-             <div style="opacity:.75;font-size:12px;">{proxima_txt}</div></div>
+             <div class="auto-status-big">{faltam}</div>
+             <div class="auto-status-sub">{proxima_txt}</div></div>
         <div><b>Última execução</b>
              <div style="color:{cor};font-weight:900;">{status or 'Sem registro'}</div>
-             <div style="opacity:.75;font-size:12px;">{ultima_txt} · {tipo or '-'} · {_formatar_duracao(duracao)}</div></div>
+             <div class="auto-status-sub">{ultima_txt} · {tipo or '-'} · {_formatar_duracao(duracao)}</div></div>
       </div>
-      {f'<div style="margin-top:10px;color:#fca5a5;"><b>Motivo:</b> {erro}</div>' if erro else ''}
+      {motivo_html}
     </div>
     """)
 
@@ -5334,13 +5192,13 @@ else:
     render_motor_atualizacao_automatica(hub_atual)
 
     aba_dashboard, aba_ranking, aba_inteligencia, aba_aceite, aba_captacao, aba_ocorrencias, aba_config = st.tabs([
-        f"📊 Dashboard {hub_atual}",
-        f"🏆 Ranking {hub_atual}",
-        f"📈 Inteligência {hub_atual}",
-        f"📲 Aceite de Rotas {hub_atual}",
-        f"🎯 Captação {hub_atual}",
-        f"📋 Ocorrências {hub_atual}",
-        f"⚙️ Configuração {hub_atual}"
+        "📊 Dashboard",
+        "🏆 Ranking",
+        "📈 Inteligência",
+        "📲 Aceite de Rotas",
+        "🎯 Captação",
+        "📋 Ocorrências",
+        "⚙️ Configuração"
     ])
 
     with aba_dashboard:
