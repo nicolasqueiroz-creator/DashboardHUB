@@ -7,7 +7,9 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 import math
 import base64
 import json
-import pickle
+import hmac
+import logging
+import secrets as _secrets
 import requests
 import re
 import time
@@ -46,7 +48,7 @@ BASE_DIR = Path(__file__).parent
 LOGO_PATH = BASE_DIR / "shopee_logo.png"
 CSS_PATH = BASE_DIR / "style.css"
 STATE_PATH = BASE_DIR / "dashboard_state.json"
-ROTAS_CACHE_PATH = BASE_DIR / "rotas_cache.pkl"
+ROTAS_CACHE_PATH = BASE_DIR / "rotas_cache.json"
 USERS_PATH = BASE_DIR / "usuarios.json"
 PENDING_USERS_PATH = BASE_DIR / "cadastros_pendentes.json"
 SESSIONS_PATH = BASE_DIR / "sessoes.json"
@@ -66,17 +68,123 @@ SUPABASE_TABLE_FECHAMENTO_DRIVER = "historico_fechamento_driver"
 FECHAMENTO_AUTO_HORA = 23
 FECHAMENTO_AUTO_MINUTO = 50
 
+_logger = logging.getLogger("dashboard_hubs")
+
+
 def safe_log(msg):
+    _logger.info(msg)
     try:
         st.session_state.terminal.append(f"> {msg}")
     except Exception:
         pass
 
 
+NIVEIS_AVISO = {"erro": "🔴", "aviso": "🟠", "info": "🔵"}
+
+
+def registrar_aviso(area, msg, hub=None, nivel="erro", dica=None):
+    """
+    Ponto único para registrar problemas. Vai para o log do servidor e para o painel da tela.
+    - area: agrupa no painel (ex.: "Salvamento", "Login", "Atualização", "Fechamento").
+    - Mensagens iguais (mesma área, hub e texto) não se repetem: só aumenta o contador.
+    - Seguro para chamar de qualquer lugar; nunca levanta exceção.
+    """
+    texto = str(msg)[:500]
+    _logger.log(logging.ERROR if nivel == "erro" else logging.WARNING, "[%s] %s %s", area, hub or "", texto)
+    try:
+        agora_txt = datetime.now(FUSO_BRASIL).strftime("%d/%m %H:%M:%S")
+        itens = st.session_state.setdefault("_erros_persistencia", [])
+        chave = (area, hub or "", texto[:200])
+        for item in itens:
+            if item.get("chave") == chave:
+                item["vezes"] = item.get("vezes", 1) + 1
+                item["quando"] = agora_txt
+                if nivel == "erro":
+                    item["nivel"] = "erro"
+                return
+        itens.append({
+            "chave": chave, "area": area, "hub": hub or "", "nivel": nivel,
+            "erro": texto, "dica": dica or "", "quando": agora_txt, "vezes": 1,
+        })
+        del itens[:-50]
+    except Exception:
+        pass  # sem contexto do Streamlit (thread de trabalho): o log do servidor já guardou
+
+
+def registrar_erro_persistencia(msg, hub=None):
+    """Compatibilidade: erros de gravação/leitura de dados."""
+    registrar_aviso("Salvamento", msg, hub=hub, nivel="erro",
+                    dica="Confira a conexão, as tabelas e a chave do Supabase.")
+
+
+def supabase_configurado():
+    return bool(create_client and SUPABASE_URL and SUPABASE_KEY)
+
+
+@st.cache_resource(show_spinner=False)
+def _criar_cliente_supabase(url, key):
+    return create_client(url, key)
+
+
 def get_supabase():
-    if not create_client or not SUPABASE_URL or not SUPABASE_KEY:
+    if not supabase_configurado():
         return None
-    return create_client(SUPABASE_URL, SUPABASE_KEY)
+    try:
+        return _criar_cliente_supabase(SUPABASE_URL, SUPABASE_KEY)
+    except Exception as e:
+        registrar_erro_persistencia(f"Não foi possível criar o cliente Supabase: {e}")
+        return None
+
+
+def avisar_resultado_salvamento(ok, o_que="Configurações"):
+    """Mostra o resultado REAL do salvamento (antes o app sempre dizia 'salvo na nuvem')."""
+    if ok and supabase_configurado():
+        st.success(f"{o_que} salvas na nuvem.")
+    elif ok:
+        st.warning(f"{o_que} salvas apenas neste servidor (Supabase não configurado).")
+    else:
+        st.error(f"{o_que} NÃO foram salvas na nuvem. Seus dados podem se perder ao recarregar.")
+        erros = st.session_state.get("_erros_persistencia", [])
+        if erros:
+            st.caption(f"Último erro: {erros[-1]['erro']}")
+
+
+def mostrar_alerta_persistencia(hub=None):
+    """Painel único de problemas, agrupado por área. Aparece na home e no dashboard dos hubs."""
+    if not supabase_configurado():
+        st.warning("⚠️ Supabase não configurado: os dados ficam só neste servidor e podem ser perdidos em reinícios.")
+
+    itens = st.session_state.get("_erros_persistencia", [])
+    if hub:
+        itens = [i for i in itens if not i.get("hub") or i.get("hub") == hub]
+    if not itens:
+        return
+
+    qtd_erros = sum(1 for i in itens if i.get("nivel") == "erro")
+    qtd_avisos = len(itens) - qtd_erros
+    partes = []
+    if qtd_erros:
+        partes.append(f"{qtd_erros} erro(s)")
+    if qtd_avisos:
+        partes.append(f"{qtd_avisos} aviso(s)")
+    icone = "🔴" if qtd_erros else "🟠"
+
+    with st.expander(f"{icone} Problemas registrados: {' e '.join(partes)} — clique para ver", expanded=False):
+        areas = {}
+        for item in itens:
+            areas.setdefault(item.get("area", "Geral"), []).append(item)
+        for area in sorted(areas):
+            st.markdown(f"**{area}**")
+            for item in sorted(areas[area], key=lambda x: x.get("quando", ""), reverse=True):
+                emoji = NIVEIS_AVISO.get(item.get("nivel"), "🔴")
+                onde = f" · {item['hub']}" if item.get("hub") else ""
+                vezes = f" (×{item['vezes']})" if item.get("vezes", 1) > 1 else ""
+                st.caption(f"{emoji} {item.get('quando', '')}{onde} — {item.get('erro', '')}{vezes}")
+                if item.get("dica"):
+                    st.caption(f"↳ O que fazer: {item['dica']}")
+        if st.button("Limpar avisos", key=f"limpar_avisos_persistencia_{hub or 'geral'}"):
+            st.session_state["_erros_persistencia"] = []
+            st.rerun()
 
 
 def config_default():
@@ -155,33 +263,38 @@ def aplicar_dados_hub_carregados(hub, dados):
 
 
 def salvar_hub_supabase(hub):
+    """Retorna True só se TUDO foi gravado. Erros ficam visíveis ao usuário."""
+    if not supabase_configurado():
+        safe_log("Supabase não configurado. Salvando apenas localmente.")
+        return False
     try:
         sb = get_supabase()
         if not sb:
-            safe_log("Supabase não configurado. Salvando apenas localmente.")
             return False
 
         atualizado_por = st.session_state.get("usuario_login", "")
         dados_hub = montar_dados_hub_para_salvar(hub)
+        agora_iso = agora_brasil().isoformat()
 
         sb.table(SUPABASE_TABLE_HUBS).upsert({
             "hub": hub,
             "dados": dados_hub,
             "atualizado_por": atualizado_por,
-            "atualizado_em": agora_brasil().isoformat()
+            "atualizado_em": agora_iso,
         }, on_conflict="hub").execute()
 
         sb.table(SUPABASE_TABLE_ROTAS).upsert({
             "hub": hub,
             "rotas": st.session_state.rotas_por_hub.get(hub, []),
             "atualizado_por": atualizado_por,
-            "atualizado_em": agora_brasil().isoformat()
+            "atualizado_em": agora_iso,
         }, on_conflict="hub").execute()
 
+        st.session_state[f"ultimo_salvamento_supabase_{hub}"] = agora_iso
         return True
 
     except Exception as e:
-        safe_log(f"Erro ao salvar {hub} no Supabase: {e}")
+        registrar_erro_persistencia(f"Erro ao salvar {hub} no Supabase: {e}")
         return False
 
 
@@ -214,7 +327,7 @@ def carregar_supabase():
         return True
 
     except Exception as e:
-        safe_log(f"Erro ao carregar Supabase: {e}")
+        registrar_erro_persistencia(f"Erro ao carregar dados do Supabase: {e}")
         return False
 
 
@@ -242,7 +355,7 @@ def sincronizar_widgets_config_hub(hub):
         st.session_state[f"auto_update_minutes_{hub}"] = auto_minutos
         st.session_state[f"auto_interval_label_{hub}"] = mapa_rotulos.get(auto_minutos, "1 hora")
     except Exception as e:
-        safe_log(f"Erro ao sincronizar campos do hub {hub}: {e}")
+        registrar_aviso("Configuração", f"Não consegui preencher os campos da Configuração com os dados salvos: {e}", hub=hub, nivel="aviso")
 
 
 def carregar_hub_supabase(hub, atualizar_widgets=False):
@@ -285,7 +398,7 @@ def carregar_hub_supabase(hub, atualizar_widgets=False):
         return True
 
     except Exception as e:
-        safe_log(f"Erro ao carregar {hub} no Supabase: {e}")
+        registrar_erro_persistencia(f"Erro ao carregar {hub} no Supabase: {e}")
         return False
 
 
@@ -312,8 +425,35 @@ logo64 = img_base64(LOGO_PATH)
 # LOGIN, USUÁRIOS E CONTROLE DE ACESSO
 # =========================================================
 
+_PBKDF2_ITERACOES = 240_000
+
+
 def hash_senha(senha):
+    """PBKDF2-SHA256 com salt aleatório (biblioteca padrão, sem dependências novas)."""
+    salt = os.urandom(16)
+    dk = hashlib.pbkdf2_hmac("sha256", str(senha or "").encode("utf-8"), salt, _PBKDF2_ITERACOES)
+    return f"pbkdf2_sha256${_PBKDF2_ITERACOES}${salt.hex()}${dk.hex()}"
+
+
+def _hash_senha_legado(senha):
     return hashlib.sha256(str(senha or "").encode("utf-8")).hexdigest()
+
+
+def senha_confere(senha, armazenado):
+    """Aceita o formato novo (PBKDF2) e o legado (SHA-256 puro) para migração transparente."""
+    armazenado = str(armazenado or "")
+    try:
+        if armazenado.startswith("pbkdf2_sha256$"):
+            _, iteracoes, salt, esperado = armazenado.split("$")
+            dk = hashlib.pbkdf2_hmac("sha256", str(senha or "").encode("utf-8"), bytes.fromhex(salt), int(iteracoes))
+            return hmac.compare_digest(dk.hex(), esperado)
+        return hmac.compare_digest(_hash_senha_legado(senha), armazenado)
+    except Exception:
+        return False
+
+
+def senha_precisa_upgrade(armazenado):
+    return not str(armazenado or "").startswith("pbkdf2_sha256$")
 
 
 def normalizar_login(login):
@@ -321,11 +461,20 @@ def normalizar_login(login):
 
 
 def usuario_padrao_admin():
+    """Admin inicial. A senha vem de st.secrets['ADMIN_INITIAL_PASSWORD'];
+    sem ela, gera uma senha aleatória e imprime UMA vez no log do servidor."""
+    try:
+        senha = str(st.secrets.get("ADMIN_INITIAL_PASSWORD", "") or "")
+    except Exception:
+        senha = ""
+    if not senha:
+        senha = _secrets.token_urlsafe(12)
+        print(f"[SEGURANCA] Senha temporária gerada para o admin 'nicolas': {senha} (troque em Gestão de usuários)", flush=True)
     return {
         "nicolas": {
             "nome": "Nicolas Queiroz",
             "email": "nicolas.queiroz@shopee.com",
-            "senha_hash": hash_senha("123456"),
+            "senha_hash": hash_senha(senha),
             "perfil": "admin",
             "hub": "TODOS",
             "ativo": True,
@@ -339,17 +488,29 @@ def _carregar_json_local(path, padrao=None):
             with open(path, "r", encoding="utf-8") as f:
                 dados = json.load(f)
                 return dados if isinstance(dados, dict) else (padrao or {})
-    except Exception:
-        pass
+    except Exception as e:
+        registrar_aviso("Arquivos locais", f"Não consegui ler {path.name}: {e}", nivel="aviso", dica="O arquivo pode estar corrompido; o app usa valores padrão.")
     return padrao or {}
 
 
-def _salvar_json_local(path, dados):
+def _salvar_json_local(path, dados, compacto=False):
+    """Gravação atômica (arquivo temporário único + replace). Retorna True/False."""
+    tmp = path.with_name(f"{path.name}.{uuid.uuid4().hex}.tmp")
     try:
-        with open(path, "w", encoding="utf-8") as f:
-            json.dump(dados, f, ensure_ascii=False, indent=2)
-    except Exception:
-        pass
+        with open(tmp, "w", encoding="utf-8") as f:
+            if compacto:
+                json.dump(dados, f, ensure_ascii=False, separators=(",", ":"))
+            else:
+                json.dump(dados, f, ensure_ascii=False, indent=2)
+        os.replace(tmp, path)
+        return True
+    except Exception as e:
+        registrar_erro_persistencia(f"Falha ao gravar {path.name}: {e}")
+        try:
+            tmp.unlink()
+        except Exception:
+            pass
+        return False
 
 
 def _supabase_ler_mapa(tabela, coluna_chave):
@@ -382,7 +543,7 @@ def _supabase_ler_mapa(tabela, coluna_chave):
                 resultado[str(chave)] = dados
         return resultado
     except Exception as e:
-        safe_log(f"Erro ao carregar {tabela} do Supabase: {e}")
+        registrar_erro_persistencia(f"Erro ao carregar {tabela} do Supabase: {e}")
         return None
 
 
@@ -447,45 +608,40 @@ def _linha_supabase_aberta(tabela, coluna_chave, chave, dados):
 
 def _supabase_salvar_mapa(tabela, coluna_chave, mapa):
     """
-    Sincroniza registros no Supabase.
-    Funciona com tabela no formato JSONB (chave + dados) e também com tabela
-    em colunas abertas, como usuarios(usuario, nome, email, senha_hash...).
+    Grava os registros do mapa por UPSERT. Não apaga mais a tabela inteira
+    (antes, uma falha no meio do caminho ou duas pessoas salvando ao mesmo tempo
+    podiam apagar todos os usuários). Remoções são feitas só por _supabase_remover_registro.
     """
     sb = get_supabase()
     if not sb:
         return False
 
     mapa = mapa if isinstance(mapa, dict) else {}
-
-    linhas_json = []
-    linhas_abertas = []
+    linhas_json, linhas_abertas = [], []
     for chave, dados in mapa.items():
         if not chave or not isinstance(dados, dict):
             continue
         linhas_json.append(_linha_supabase_generica(tabela, coluna_chave, chave, dados))
         linhas_abertas.append(_linha_supabase_aberta(tabela, coluna_chave, chave, dados))
 
-    # 1ª tentativa: modelo JSONB: chave + dados
+    if not linhas_json:
+        return True
+
     try:
-        sb.table(tabela).delete().neq(coluna_chave, "__registro_inexistente__").execute()
-        if linhas_json:
-            sb.table(tabela).upsert(linhas_json, on_conflict=coluna_chave).execute()
+        sb.table(tabela).upsert(linhas_json, on_conflict=coluna_chave).execute()
         return True
     except Exception as e_json:
         safe_log(f"Fallback Supabase para {tabela} em colunas abertas: {e_json}")
 
-    # 2ª tentativa: modelo aberto
     try:
-        sb.table(tabela).delete().neq(coluna_chave, "__registro_inexistente__").execute()
-        if linhas_abertas:
-            sb.table(tabela).upsert(linhas_abertas, on_conflict=coluna_chave).execute()
+        sb.table(tabela).upsert(linhas_abertas, on_conflict=coluna_chave).execute()
         return True
     except Exception as e_aberto:
-        safe_log(f"Erro ao salvar {tabela} no Supabase: {e_aberto}")
+        registrar_erro_persistencia(f"Erro ao salvar {tabela} no Supabase: {e_aberto}")
         return False
 
 
-def _supabase_upsert_um_registro(tabela, coluna_chave, chave, dados):
+def _supabase_upsert_um_registro(tabela, coluna_chave, chave, dados, silencioso=False):
     """Salva um único registro sem apagar os demais. Aceita JSONB ou colunas abertas."""
     sb = get_supabase()
     if not sb:
@@ -507,7 +663,42 @@ def _supabase_upsert_um_registro(tabela, coluna_chave, chave, dados):
         ).execute()
         return True
     except Exception as e_aberto:
-        safe_log(f"Erro ao salvar registro em {tabela}: {e_aberto}")
+        if silencioso:
+            safe_log(f"Erro ao salvar registro em {tabela}: {e_aberto}")
+        else:
+            registrar_erro_persistencia(f"Erro ao salvar registro em {tabela}: {e_aberto}")
+        return False
+
+
+def _supabase_ler_um(tabela, coluna_chave, chave):
+    """Lê um único registro pela chave (sem baixar a tabela inteira)."""
+    sb = get_supabase()
+    if not sb or not chave:
+        return None
+    try:
+        resp = sb.table(tabela).select("*").eq(coluna_chave, str(chave)).limit(1).execute()
+        itens = resp.data or []
+        if not itens:
+            return None
+        item = itens[0]
+        if isinstance(item.get("dados"), dict):
+            return item["dados"]
+        return {k: v for k, v in item.items()
+                if k not in [coluna_chave, "id", "created_at", "updated_at", "atualizado_em"]}
+    except Exception as e:
+        registrar_aviso("Login", f"Não consegui validar a sessão no Supabase ({tabela}): {e}", nivel="aviso", dica="Se o login cair sozinho, confira a tabela sessoes.")
+        return None
+
+
+def _supabase_remover_registro(tabela, coluna_chave, chave):
+    sb = get_supabase()
+    if not sb or not chave:
+        return False
+    try:
+        sb.table(tabela).delete().eq(coluna_chave, str(chave)).execute()
+        return True
+    except Exception as e:
+        registrar_erro_persistencia(f"Erro ao remover {chave} de {tabela}: {e}")
         return False
 
 
@@ -526,6 +717,7 @@ def salvar_usuario_individual(usuario, dados):
     _salvar_json_local(USERS_PATH, usuarios_local)
 
     return bool(ok_supabase)
+
 
 def _corrigir_usuarios_legado(usuarios):
     usuarios = usuarios if isinstance(usuarios, dict) else {}
@@ -562,7 +754,7 @@ def carregar_usuarios():
                 salvar_usuarios(usuarios_supabase)
             return usuarios_supabase
     except Exception as e:
-        safe_log(f"Falha ao carregar usuários no Supabase: {e}")
+        registrar_aviso("Login", f"Não consegui ler os usuários no Supabase; usando a cópia local: {e}", nivel="erro", dica="Confira a tabela usuarios e a chave do Supabase. Usuários novos podem não aparecer.")
 
     usuarios = _carregar_json_local(USERS_PATH, {})
     if not usuarios:
@@ -576,13 +768,13 @@ def carregar_usuarios():
 
 
 def salvar_usuarios(usuarios):
+    """Upsert de todos os usuários informados (sem apagar os demais)."""
     usuarios = usuarios if isinstance(usuarios, dict) else {}
-    if _supabase_salvar_mapa(SUPABASE_TABLE_USUARIOS, "usuario", usuarios):
-        # Mantém um backup local, mas a fonte oficial passa a ser o Supabase.
-        _salvar_json_local(USERS_PATH, usuarios)
-        return True
-    _salvar_json_local(USERS_PATH, usuarios)
-    return False
+    ok = _supabase_salvar_mapa(SUPABASE_TABLE_USUARIOS, "usuario", usuarios)
+    local = _carregar_json_local(USERS_PATH, {})
+    local.update(usuarios)
+    _salvar_json_local(USERS_PATH, local)
+    return ok
 
 
 def carregar_pendentes():
@@ -591,29 +783,86 @@ def carregar_pendentes():
         if pendentes is not None:
             return pendentes
     except Exception as e:
-        safe_log(f"Falha ao carregar pendentes no Supabase: {e}")
+        registrar_aviso("Login", f"Não consegui ler os cadastros pendentes no Supabase; usando a cópia local: {e}", nivel="aviso")
     return _carregar_json_local(PENDING_USERS_PATH, {})
 
 
-def salvar_pendentes(pendentes):
-    pendentes = pendentes if isinstance(pendentes, dict) else {}
-    if _supabase_salvar_mapa(SUPABASE_TABLE_PENDENTES, "usuario", pendentes):
-        _salvar_json_local(PENDING_USERS_PATH, pendentes)
-        return
-    _salvar_json_local(PENDING_USERS_PATH, pendentes)
+def salvar_pendente_individual(usuario, dados):
+    usuario = normalizar_login(usuario)
+    if not usuario or not isinstance(dados, dict):
+        return False
+    local = _carregar_json_local(PENDING_USERS_PATH, {})
+    local[usuario] = dados
+    ok_local = _salvar_json_local(PENDING_USERS_PATH, local)
+    if supabase_configurado():
+        return _supabase_upsert_um_registro(SUPABASE_TABLE_PENDENTES, "usuario", usuario, dados)
+    return ok_local
+
+
+def remover_pendente(usuario):
+    usuario = normalizar_login(usuario)
+    ok = True
+    if supabase_configurado():
+        ok = _supabase_remover_registro(SUPABASE_TABLE_PENDENTES, "usuario", usuario)
+    local = _carregar_json_local(PENDING_USERS_PATH, {})
+    local.pop(usuario, None)
+    _salvar_json_local(PENDING_USERS_PATH, local)
+    return ok
+
+
+SESSAO_DURACAO_HORAS = 12
+
+
+def _sessao_expirada(sessao):
+    try:
+        exp = sessao.get("expira_iso")
+        if exp:
+            return datetime.fromisoformat(exp) < agora_brasil()
+        criado = datetime.strptime(sessao.get("criado_em", ""), "%d/%m/%Y %H:%M").replace(tzinfo=FUSO_BRASIL)
+        return criado + timedelta(hours=SESSAO_DURACAO_HORAS) < agora_brasil()
+    except Exception:
+        return True
 
 
 def carregar_sessoes():
-    """
-    Sessões ficam locais para não derrubar login ao trocar de página/aba.
-    Usuários e pendentes continuam no Supabase; sessão é só controle do navegador.
-    """
-    return _carregar_json_local(SESSIONS_PATH, {})
+    """Cache local de sessões (a fonte compartilhada é o Supabase, quando disponível)."""
+    sessoes = _carregar_json_local(SESSIONS_PATH, {})
+    return {t: s for t, s in sessoes.items() if isinstance(s, dict) and not _sessao_expirada(s)}
 
 
 def salvar_sessoes(sessoes):
     sessoes = sessoes if isinstance(sessoes, dict) else {}
-    _salvar_json_local(SESSIONS_PATH, sessoes)
+    _salvar_json_local(SESSIONS_PATH, {t: s for t, s in sessoes.items() if not _sessao_expirada(s)})
+
+
+def _sessao_gravar(token, dados):
+    sessoes = carregar_sessoes()
+    sessoes[token] = dados
+    salvar_sessoes(sessoes)
+    if supabase_configurado():
+        _supabase_upsert_um_registro(SUPABASE_TABLE_SESSOES, "token", token, dados, silencioso=True)
+
+
+def _sessao_obter(token):
+    """Sessão válida (não expirada) ou None. Procura no cache local e depois no Supabase."""
+    if not token:
+        return None
+    sessao = carregar_sessoes().get(token)
+    if not sessao and supabase_configurado():
+        sessao = _supabase_ler_um(SUPABASE_TABLE_SESSOES, "token", token)
+    if not isinstance(sessao, dict) or _sessao_expirada(sessao) or not sessao.get("usuario"):
+        return None
+    return sessao
+
+
+def _sessao_remover(token):
+    if not token:
+        return
+    sessoes = carregar_sessoes()
+    sessoes.pop(token, None)
+    salvar_sessoes(sessoes)
+    if supabase_configurado():
+        _supabase_remover_registro(SUPABASE_TABLE_SESSOES, "token", token)
 
 
 def encontrar_usuario_por_login(login_digitado, usuarios):
@@ -625,15 +874,15 @@ def encontrar_usuario_por_login(login_digitado, usuarios):
 
 
 def criar_sessao(usuario, dados):
-    token = uuid.uuid4().hex
+    token = _secrets.token_urlsafe(32)
     usuario_norm = normalizar_login(usuario)
+    agora = agora_brasil()
 
-    sessoes = carregar_sessoes()
-    sessoes[token] = {
+    _sessao_gravar(token, {
         "usuario": usuario_norm,
-        "criado_em": agora_brasil().strftime("%d/%m/%Y %H:%M")
-    }
-    salvar_sessoes(sessoes)
+        "criado_em": agora.strftime("%d/%m/%Y %H:%M"),
+        "expira_iso": (agora + timedelta(hours=SESSAO_DURACAO_HORAS)).isoformat(),
+    })
 
     st.session_state.auth_token = token
     st.session_state.logado = True
@@ -651,16 +900,12 @@ def criar_sessao(usuario, dados):
 def restaurar_sessao_por_token():
     """
     Mantém o login ao navegar pelo app.
-
-    Ordem de restauração:
-    1) session_state já logado.
-    2) token salvo em sessoes.json local.
-    3) fallback pelo parâmetro u da URL, validando que o usuário existe e está ativo.
-       Esse fallback evita voltar ao login caso o Streamlit reinicie a sessão no mobile.
+    SEGURANÇA: só restaura com um token válido e não expirado. O parâmetro ?u= da URL
+    NÃO autentica mais ninguém (antes, ?u=nicolas entrava como admin sem senha).
     """
     if st.session_state.get("logado", False):
         token_atual = st.session_state.get("auth_token") or st.query_params.get("auth", "")
-        usuario_atual = st.session_state.get("usuario_login") or st.query_params.get("u", "")
+        usuario_atual = st.session_state.get("usuario_login") or ""
         if token_atual:
             st.query_params["auth"] = token_atual
         if usuario_atual:
@@ -668,35 +913,15 @@ def restaurar_sessao_por_token():
         return True
 
     token = st.session_state.get("auth_token") or st.query_params.get("auth", "")
-    usuario_url = normalizar_login(st.query_params.get("u", ""))
-
-    usuarios = carregar_usuarios()
-
-    usuario = ""
-    if token:
-        sessoes = carregar_sessoes()
-        sessao = sessoes.get(token, {})
-        usuario = normalizar_login(sessao.get("usuario", ""))
-
-    if not usuario and usuario_url:
-        usuario = usuario_url
-
-    if not usuario:
+    sessao = _sessao_obter(token)
+    if not sessao:
         return False
 
-    dados = usuarios.get(usuario)
+    usuario = normalizar_login(sessao.get("usuario", ""))
+    dados = carregar_usuarios().get(usuario)
     if not dados or not dados.get("ativo", False):
+        _sessao_remover(token)
         return False
-
-    if not token:
-        token = uuid.uuid4().hex
-
-    sessoes = carregar_sessoes()
-    sessoes[token] = {
-        "usuario": usuario,
-        "criado_em": sessoes.get(token, {}).get("criado_em", agora_brasil().strftime("%d/%m/%Y %H:%M"))
-    }
-    salvar_sessoes(sessoes)
 
     st.session_state.auth_token = token
     st.session_state.logado = True
@@ -759,11 +984,9 @@ def fazer_logout():
     token = st.session_state.get("auth_token", st.query_params.get("auth", ""))
     if token:
         try:
-            sessoes = carregar_sessoes()
-            sessoes.pop(token, None)
-            salvar_sessoes(sessoes)
-        except Exception:
-            pass
+            _sessao_remover(token)
+        except Exception as e:
+            registrar_aviso("Login", f"Não consegui encerrar a sessão no servidor: {e}", nivel="aviso")
 
     for chave in ["logado", "auth_token", "usuario_login", "usuario_nome", "usuario_email", "perfil", "hub_permitido"]:
         st.session_state.pop(chave, None)
@@ -869,15 +1092,28 @@ html, body {{ margin:0; padding:0; background:transparent; font-family:Arial, He
                 st.session_state["mostrar_cadastro_login"] = True
                 st.rerun()
             if entrar:
+                bloqueio_ate = st.session_state.get("_login_bloqueio_ate", 0)
+                if time.time() < bloqueio_ate:
+                    st.error(f"Muitas tentativas. Aguarde {int(bloqueio_ate - time.time())}s e tente novamente.")
+                    st.stop()
                 usuarios = carregar_usuarios()
                 usuario, dados = encontrar_usuario_por_login(login_digitado, usuarios)
                 if not dados:
                     st.error("Usuário/e-mail ou senha inválidos.")
                 elif not dados.get("ativo", False):
                     st.error("Seu usuário está inativo. Procure a liderança/admin.")
-                elif dados.get("senha_hash") != hash_senha(senha_digitada):
+                elif not senha_confere(senha_digitada, dados.get("senha_hash")):
+                    tentativas = st.session_state.get("_login_tentativas", 0) + 1
+                    st.session_state["_login_tentativas"] = tentativas
+                    if tentativas >= 5:
+                        st.session_state["_login_bloqueio_ate"] = time.time() + 60
+                        st.session_state["_login_tentativas"] = 0
                     st.error("Usuário/e-mail ou senha inválidos.")
                 else:
+                    st.session_state["_login_tentativas"] = 0
+                    if senha_precisa_upgrade(dados.get("senha_hash")):
+                        dados["senha_hash"] = hash_senha(senha_digitada)
+                        salvar_usuario_individual(usuario, dados)
                     token = criar_sessao(usuario, dados)
                     if not usuario_logado_eh_gestao() and st.session_state.hub_permitido in HUBS:
                         st.session_state.hub = st.session_state.hub_permitido
@@ -910,14 +1146,18 @@ html, body {{ margin:0; padding:0; background:transparent; font-family:Arial, He
                     st.error("Preencha todos os campos.")
                 elif senha != confirmar:
                     st.error("As senhas não conferem.")
+                elif len(senha) < 8:
+                    st.error("A senha deve ter pelo menos 8 caracteres.")
                 elif usuario_norm in usuarios or usuario_norm in pendentes:
                     st.error("Esse usuário já existe ou já está pendente de aprovação.")
                 elif any(email_norm == normalizar_login(d.get("email", "")) for d in usuarios.values()):
                     st.error("Esse e-mail já está cadastrado.")
                 else:
                     pendentes[usuario_norm] = {"nome": nome.strip(), "email": email_norm, "senha_hash": hash_senha(senha), "perfil_solicitado": "analista", "hub": hub, "status": "pendente", "criado_em": agora_brasil().strftime("%d/%m/%Y %H:%M")}
-                    salvar_pendentes(pendentes)
-                    st.success("Cadastro solicitado com sucesso. Aguarde aprovação da liderança/admin.")
+                    if salvar_pendente_individual(usuario_norm, pendentes[usuario_norm]):
+                        st.success("Cadastro solicitado com sucesso. Aguarde aprovação da liderança/admin.")
+                    else:
+                        st.error("Não foi possível registrar o cadastro agora. Tente novamente em instantes.")
 
 
 def render_acesso_negado(hub):
@@ -956,10 +1196,10 @@ def render_admin_usuarios():
                     if st.button("Aprovar", key=f"aprovar_{usuario}", type="primary", use_container_width=True):
                         usuarios[usuario] = {"nome": dados.get("nome", usuario), "email": dados.get("email", ""), "senha_hash": dados.get("senha_hash", ""), "perfil": perfil_aprovado, "hub": hub_aprovado, "ativo": True}
                         pendentes.pop(usuario, None)
-                        salvar_usuarios(usuarios); salvar_pendentes(pendentes); st.rerun()
+                        salvar_usuario_individual(usuario, usuarios[usuario]); remover_pendente(usuario); st.rerun()
                     if st.button("Rejeitar", key=f"rejeitar_{usuario}", use_container_width=True):
                         pendentes.pop(usuario, None)
-                        salvar_pendentes(pendentes); st.rerun()
+                        remover_pendente(usuario); st.rerun()
 
     st.subheader("Usuários cadastrados")
     for usuario, dados in list(usuarios.items()):
@@ -979,8 +1219,21 @@ def render_admin_usuarios():
                 ativo = st.toggle("Ativo", value=bool(dados.get("ativo", True)), key=f"ativo_user_{usuario}")
                 if st.button("Salvar", key=f"salvar_user_{usuario}", type="primary", use_container_width=True):
                     dados["perfil"] = perfil_editado; dados["hub"] = hub_editado; dados["ativo"] = ativo
-                    salvar_usuarios(usuarios)
-                    st.success("Usuário atualizado.")
+                    if salvar_usuario_individual(usuario, dados):
+                        st.success("Usuário atualizado.")
+                    else:
+                        st.error("Não consegui salvar no Supabase. Veja os avisos de salvamento.")
+            with st.expander("🔑 Redefinir senha"):
+                nova_senha = st.text_input("Nova senha", type="password", key=f"nova_senha_{usuario}")
+                if st.button("Redefinir senha", key=f"reset_senha_{usuario}"):
+                    if len(nova_senha) < 8:
+                        st.error("A senha deve ter pelo menos 8 caracteres.")
+                    else:
+                        dados["senha_hash"] = hash_senha(nova_senha)
+                        if salvar_usuario_individual(usuario, dados):
+                            st.success("Senha redefinida.")
+                        else:
+                            st.error("Não consegui salvar a nova senha no Supabase.")
 
     with st.expander("Criar usuário manualmente"):
         with st.form("form_criar_usuario_manual"):
@@ -1023,36 +1276,16 @@ def render_admin_usuarios():
 # =========================================================
 
 def carregar_rotas_cache():
-    try:
-        if ROTAS_CACHE_PATH.exists():
-            with open(ROTAS_CACHE_PATH, "rb") as f:
-                dados = pickle.load(f)
-                if isinstance(dados, dict):
-                    return dados
-    except Exception:
-        return {}
-    return {}
+    dados = _carregar_json_local(ROTAS_CACHE_PATH, {})
+    return dados if isinstance(dados, dict) else {}
 
 
 def salvar_rotas_cache():
-    try:
-        rotas = st.session_state.get("rotas_por_hub", {})
-        tmp_path = ROTAS_CACHE_PATH.with_suffix(".tmp")
-        with open(tmp_path, "wb") as f:
-            pickle.dump(rotas, f, protocol=pickle.HIGHEST_PROTOCOL)
-        tmp_path.replace(ROTAS_CACHE_PATH)
-    except Exception:
-        pass
+    return _salvar_json_local(ROTAS_CACHE_PATH, st.session_state.get("rotas_por_hub", {}), compacto=True)
 
 
 def carregar_estado_persistido():
-    estado = {}
-    try:
-        if STATE_PATH.exists():
-            with open(STATE_PATH, "r", encoding="utf-8") as f:
-                estado = json.load(f)
-    except Exception:
-        estado = {}
+    estado = _carregar_json_local(STATE_PATH, {})
     rotas_cache = carregar_rotas_cache()
     if rotas_cache:
         estado["rotas_por_hub"] = rotas_cache
@@ -1060,6 +1293,10 @@ def carregar_estado_persistido():
 
 
 def salvar_estado_persistido(hub_para_salvar=None):
+    """
+    Salva cópia local (backup) e no Supabase (fonte oficial).
+    Retorna True se o destino oficial gravou: Supabase quando configurado, senão o disco local.
+    """
     try:
         estado = {
             "hub": st.session_state.get("hub", "LPE-12"),
@@ -1069,23 +1306,19 @@ def salvar_estado_persistido(hub_para_salvar=None):
             "contatos_por_hub": st.session_state.get("contatos_por_hub", {}),
             "config_por_hub": st.session_state.get("config_por_hub", {}),
         }
-
-        tmp_path = STATE_PATH.with_suffix(".tmp")
-        with open(tmp_path, "w", encoding="utf-8") as f:
-            json.dump(estado, f, ensure_ascii=False, separators=(",", ":"))
-
-        tmp_path.replace(STATE_PATH)
-        salvar_rotas_cache()
-
-        hub_alvo = hub_para_salvar or st.session_state.get("hub")
-        if hub_alvo in HUBS:
-            salvar_hub_supabase(hub_alvo)
-
+        ok_local = _salvar_json_local(STATE_PATH, estado, compacto=True)
+        ok_local = salvar_rotas_cache() and ok_local
     except Exception as e:
-        try:
-            log(f"Erro ao salvar estado persistido: {e}")
-        except Exception:
-            pass
+        ok_local = False
+        registrar_erro_persistencia(f"Erro ao salvar estado local: {e}")
+
+    if not supabase_configurado():
+        return ok_local
+
+    hub_alvo = hub_para_salvar or st.session_state.get("hub")
+    if hub_alvo not in HUBS:
+        return ok_local
+    return salvar_hub_supabase(hub_alvo)
 
 def hub_default():
     return {
@@ -1126,43 +1359,49 @@ if "consolidado_resultado" not in st.session_state:
     st.session_state.consolidado_resultado = None
 
 if "estado_carregado" not in st.session_state:
-    estado = carregar_estado_persistido()
-    if estado:
-        st.session_state.hub = estado.get("hub", st.session_state.hub)
-        st.session_state.tema_escuro = estado.get("tema_escuro", st.session_state.tema_escuro)
+    # O Supabase é a fonte oficial. O arquivo local é compartilhado por TODOS os usuários
+    # do servidor, então só é usado como reserva quando o Supabase não está disponível
+    # (antes ele era lido sempre e podia mostrar dados de outro analista/hub).
+    _supabase_ok = carregar_supabase() if supabase_configurado() else False
+    if not _supabase_ok:
+        if supabase_configurado():
+            registrar_erro_persistencia("Não foi possível ler o Supabase: exibindo a última cópia local, que pode estar desatualizada.")
+        estado = carregar_estado_persistido()
+        if estado:
+            st.session_state.hub = estado.get("hub", st.session_state.hub)
+            st.session_state.tema_escuro = estado.get("tema_escuro", st.session_state.tema_escuro)
 
-        hubs_salvos = estado.get("hubs", {})
-        if isinstance(hubs_salvos, dict):
-            for h in HUBS:
-                if h in hubs_salvos and isinstance(hubs_salvos[h], dict):
-                    st.session_state.hubs[h].update(hubs_salvos[h])
+            hubs_salvos = estado.get("hubs", {})
+            if isinstance(hubs_salvos, dict):
+                for h in HUBS:
+                    if h in hubs_salvos and isinstance(hubs_salvos[h], dict):
+                        st.session_state.hubs[h].update(hubs_salvos[h])
 
-        rotas_salvas = estado.get("rotas_por_hub", {})
-        if isinstance(rotas_salvas, dict):
-            for h in HUBS:
-                if h in rotas_salvas and isinstance(rotas_salvas[h], list):
-                    st.session_state.rotas_por_hub[h] = rotas_salvas[h]
+            rotas_salvas = estado.get("rotas_por_hub", {})
+            if isinstance(rotas_salvas, dict):
+                for h in HUBS:
+                    if h in rotas_salvas and isinstance(rotas_salvas[h], list):
+                        st.session_state.rotas_por_hub[h] = rotas_salvas[h]
 
-        config_salva = estado.get("config_por_hub", {})
-        if isinstance(config_salva, dict):
-            for h in HUBS:
-                if isinstance(config_salva.get(h), dict):
-                    atual = st.session_state.config_por_hub.get(h, config_default())
-                    atual.update(config_salva[h])
-                    st.session_state.config_por_hub[h] = atual
+            config_salva = estado.get("config_por_hub", {})
+            if isinstance(config_salva, dict):
+                for h in HUBS:
+                    if isinstance(config_salva.get(h), dict):
+                        atual = st.session_state.config_por_hub.get(h, config_default())
+                        atual.update(config_salva[h])
+                        st.session_state.config_por_hub[h] = atual
 
-        db_links = estado.get("db_links_por_hub", {})
-        if isinstance(db_links, dict):
-            st.session_state.db_links_por_hub.update(db_links)
-            for h in HUBS:
-                if st.session_state.db_links_por_hub.get(h):
-                    st.session_state.config_por_hub[h]["db_link"] = st.session_state.db_links_por_hub[h]
+            db_links = estado.get("db_links_por_hub", {})
+            if isinstance(db_links, dict):
+                st.session_state.db_links_por_hub.update(db_links)
+                for h in HUBS:
+                    if st.session_state.db_links_por_hub.get(h):
+                        st.session_state.config_por_hub[h]["db_link"] = st.session_state.db_links_por_hub[h]
 
-        contatos = estado.get("contatos_por_hub", {})
-        if isinstance(contatos, dict):
-            st.session_state.contatos_por_hub.update(contatos)
+            contatos = estado.get("contatos_por_hub", {})
+            if isinstance(contatos, dict):
+                st.session_state.contatos_por_hub.update(contatos)
 
-    carregar_supabase()
     st.session_state.estado_carregado = True
 
 params = st.query_params
@@ -1949,6 +2188,7 @@ def buscar_metricas_em_lote(curl_auth, mapa_v2, max_workers=20):
     status_txt = st.empty()
     status_txt.info(f"Iniciando consulta de pacotes para {total_ats} ATs...")
     resultados = {}
+    falhas_at = {}
     inicio_metricas = time.time()
     with ThreadPoolExecutor(max_workers=max_workers) as executor:
         tarefas = {executor.submit(buscar_metricas_pacotes_por_at, curl_auth, at): at for at in mapa_v2.keys()}
@@ -1959,6 +2199,7 @@ def buscar_metricas_em_lote(curl_auth, mapa_v2, max_workers=20):
                 resultados[at] = future.result()
             except Exception as e:
                 resultados[at] = {"Total": 0, "Entregues": 0, "On Hold": 0, "Pendentes": 0, "Performance": 0, "Performance %": "0.0%"}
+                falhas_at[at] = str(e)
                 log(f"Erro ao buscar pacotes da AT {at}: {e}")
             concluidas += 1
             progresso.progress(concluidas / total_ats)
@@ -1969,6 +2210,17 @@ def buscar_metricas_em_lote(curl_auth, mapa_v2, max_workers=20):
     time.sleep(0.15)
     progresso.empty(); status_txt.empty()
     log(f"Métricas carregadas em {tempo_total:.1f}s")
+    if falhas_at:
+        exemplos = ", ".join(list(falhas_at)[:5])
+        primeiro_erro = next(iter(falhas_at.values()))
+        registrar_aviso(
+            "Atualização",
+            f"{len(falhas_at)} de {total_ats} ATs falharam ao consultar os pacotes e ficaram com 0 entregas "
+            f"(ex.: {exemplos}). Primeiro erro: {primeiro_erro}",
+            hub=st.session_state.get("hub"), nivel="erro",
+            dica="Confira se o Bash/token do V2 ainda é válido e rode a atualização de novo. Esses zeros não são dados reais.",
+        )
+        st.warning(f"⚠️ {len(falhas_at)} AT(s) não foram consultadas e aparecem com 0 entregas. Veja o painel de problemas.")
     return resultados
 
 
@@ -2162,12 +2414,12 @@ def salvar_historico_driver_supabase(hub, rotas, limite_ofensor=95.0):
     try:
         sb = get_supabase()
         if not sb:
-            safe_log("Supabase não configurado. Histórico não salvo na nuvem.")
+            registrar_aviso("Histórico", "Supabase não configurado: histórico do driver NÃO foi salvo.", nivel="aviso")
             return False
 
         linhas = montar_linhas_historico_driver(hub, rotas, limite_ofensor=limite_ofensor)
         if not linhas:
-            safe_log("Histórico: nenhuma rota válida para salvar.")
+            registrar_aviso("Histórico", "Nenhuma rota válida para salvar no histórico (motoristas não bipados ou sem AT).", hub=hub, nivel="aviso")
             return False
 
         # Envia em lotes para evitar payload grande.
@@ -2178,7 +2430,7 @@ def salvar_historico_driver_supabase(hub, rotas, limite_ofensor=95.0):
         safe_log(f"Histórico salvo: {len(linhas)} rotas do {hub}.")
         return True
     except Exception as e:
-        safe_log(f"Erro ao salvar histórico do {hub}: {e}")
+        registrar_aviso("Histórico", f"Erro ao salvar o histórico: {e}", hub=hub, nivel="erro", dica="Verifique a tabela historico_driver no Supabase.")
         return False
 
 
@@ -2193,7 +2445,7 @@ def salvar_fechamento_driver_supabase(hub, rotas, limite_ofensor=95.0, data_fech
     try:
         sb = get_supabase()
         if not sb:
-            safe_log("Supabase não configurado. Fechamento não salvo na nuvem.")
+            registrar_aviso("Fechamento", "Supabase não configurado: fechamento NÃO foi salvo.", nivel="aviso")
             return False
 
         data_ref = data_fechamento or agora_brasil().date()
@@ -2218,7 +2470,7 @@ def salvar_fechamento_driver_supabase(hub, rotas, limite_ofensor=95.0, data_fech
             linhas.append(linha)
 
         if not linhas:
-            safe_log("Fechamento: nenhuma rota válida para salvar.")
+            registrar_aviso("Fechamento", "Nenhuma rota válida para salvar no fechamento.", hub=hub, nivel="aviso")
             return False
 
         for i in range(0, len(linhas), 300):
@@ -2231,7 +2483,7 @@ def salvar_fechamento_driver_supabase(hub, rotas, limite_ofensor=95.0, data_fech
         return True
 
     except Exception as e:
-        safe_log(f"Erro ao salvar fechamento do {hub}: {e}")
+        registrar_aviso("Fechamento", f"Erro ao salvar o fechamento: {e}", hub=hub, nivel="erro", dica="Verifique a tabela historico_fechamento_driver no Supabase.")
         return False
 
 
@@ -2252,7 +2504,7 @@ def fechamento_ja_existe_supabase(hub, data_ref=None):
         )
         return bool(resp.data)
     except Exception as e:
-        safe_log(f"Erro ao verificar fechamento do {hub}: {e}")
+        registrar_aviso("Fechamento", f"Não consegui verificar se o fechamento do dia já existe: {e}", hub=hub, nivel="aviso")
         return False
 
 
@@ -2287,7 +2539,7 @@ def auto_salvar_fechamento_driver(hub, limite_ofensor=95.0):
             origem="automatico"
         )
     except Exception as e:
-        safe_log(f"Erro no fechamento automático do {hub}: {e}")
+        registrar_aviso("Fechamento", f"Erro no fechamento automático: {e}", hub=hub, nivel="erro")
         return False
 
 
@@ -2303,7 +2555,7 @@ def carregar_fechamento_driver_supabase(hub, dias=35):
         resp = query.order("data", desc=True).execute()
         return resp.data or []
     except Exception as e:
-        safe_log(f"Erro ao carregar fechamento do {hub}: {e}")
+        registrar_aviso("Inteligência", f"Não consegui carregar o fechamento: {e}", hub=hub, nivel="erro", dica="Os gráficos de histórico podem estar incompletos.")
         return []
 
 
@@ -2319,7 +2571,7 @@ def carregar_historico_driver_supabase(hub, dias=35):
         resp = query.order("data", desc=True).execute()
         return resp.data or []
     except Exception as e:
-        safe_log(f"Erro ao carregar histórico do {hub}: {e}")
+        registrar_aviso("Inteligência", f"Não consegui carregar o histórico: {e}", hub=hub, nivel="erro", dica="Os gráficos de histórico podem estar incompletos.")
         return []
 
 
@@ -3308,6 +3560,7 @@ def voltar_home_botao():
 
 def render_home():
     render_header()
+    mostrar_alerta_persistencia()
     html('<div class="section-title">Selecione um Hub</div>')
     for hub_nome in hubs_visiveis_usuario():
         dados = st.session_state.hubs[hub_nome]
@@ -3625,7 +3878,7 @@ def carregar_config_execucao_hub(hub, usar_widgets=False):
                     cfg = _mesclar_config_sem_apagar(cfg, cfg_nuvem)
                     break
         except Exception as e:
-            safe_log(f"Não foi possível recuperar a configuração do {hub} no Supabase: {e}")
+            registrar_aviso("Configuração", f"Não consegui recuperar a configuração salva: {e}", hub=hub, nivel="aviso", dica="A atualização pode usar um Bash/ATs desatualizados.")
 
     # Normaliza ATS legado.
     if not _texto_config_valido(cfg.get("ats_am")) and _texto_config_valido(cfg.get("ats")):
@@ -3811,6 +4064,7 @@ def executar_atualizacao_hub(
             )
         salvar_estado_persistido(hub)
         log(f"ERRO: {erro}")
+        registrar_aviso("Atualização", f"A atualização ({tipo}) falhou: {erro}", hub=hub, nivel="erro")
         if status_box is not None:
             status_box.error(f"❌ Atualização falhou: {erro}")
         if exibir_mensagens:
@@ -3999,11 +4253,10 @@ def salvar_preferencia_atualizacao_automatica(hub):
         st.session_state.config_por_hub[hub] = cfg
 
         # Salva imediatamente para não depender do botão geral de configurações.
-        salvar_estado_persistido(hub)
-
-        st.session_state[f"auto_preferencia_salva_{hub}"] = agora_brasil().isoformat()
+        if salvar_estado_persistido(hub):
+            st.session_state[f"auto_preferencia_salva_{hub}"] = agora_brasil().isoformat()
     except Exception as e:
-        safe_log(f"Erro ao salvar atualização automática do {hub}: {e}")
+        registrar_aviso("Atualização", f"Não consegui salvar a atualização automática: {e}", hub=hub, nivel="erro")
 
 def render_configuracao_hub(hub):
     html(f'<div class="config-title">⚙️ Configuração Operacional - {hub}</div><div class="config-subtitle">Cole o Bash LIST, o Bash V2, informe as ATs e anexe a Database deste hub.</div>')
@@ -4149,8 +4402,7 @@ def render_configuracao_hub(hub):
             cfg_salvar["auto_next_at"] = ""
 
         st.session_state.config_por_hub[hub] = cfg_salvar
-        salvar_estado_persistido(hub)
-        st.success(f"Configurações do {hub} salvas na nuvem.")
+        avisar_resultado_salvamento(salvar_estado_persistido(hub), f"Configurações do {hub}")
 
     if carregar_contatos_btn:
         try:
@@ -4163,8 +4415,10 @@ def render_configuracao_hub(hub):
                     st.session_state.rotas_por_hub[hub],
                     contatos_database
                 )
-            salvar_estado_persistido(hub)
+            ok_salvo = salvar_estado_persistido(hub)
             st.success(f"Contatos carregados para {hub}: {len(contatos_database)}")
+            if not ok_salvo:
+                avisar_resultado_salvamento(False, "Contatos")
         except Exception as e:
             st.error(f"Não foi possível carregar a Database: {e}")
             log(f"Não foi possível carregar contatos do hub {hub}: {e}")
@@ -4369,6 +4623,56 @@ def _aceite_pos_key(hub): return f"aceite_pos_{hub}"
 def _aceite_hist_key(hub): return f"aceite_historico_{hub}"
 
 
+ACEITE_TABELA_HISTORICO = "aceite_historico"
+
+
+def aceite_salvar_item_supabase(item):
+    """Grava o envio no Supabase (sem o telefone: ele continua só na base de contatos do hub)."""
+    if not supabase_configurado():
+        return False
+    try:
+        sb = get_supabase()
+        dados = {k: v for k, v in item.items() if k != "Telefone"}
+        sb.table(ACEITE_TABELA_HISTORICO).upsert({
+            "id": item["id"],
+            "hub": item.get("hub", ""),
+            "dados": dados,
+            "prazo_iso": item.get("prazo_iso", ""),
+            "atualizado_em": agora_brasil().isoformat(),
+        }, on_conflict="id").execute()
+        return True
+    except Exception as e:
+        registrar_erro_persistencia(f"Aceite: não consegui gravar o envio no Supabase: {e}")
+        return False
+
+
+def aceite_carregar_historico_supabase(hub, historico):
+    """Mescla no histórico da tela os envios de HOJE feitos por qualquer analista deste hub."""
+    if not supabase_configurado():
+        return
+    chave_ts = f"_aceite_hist_ts_{hub}"
+    if time.time() - st.session_state.get(chave_ts, 0) < 45:
+        return
+    st.session_state[chave_ts] = time.time()
+    try:
+        sb = get_supabase()
+        inicio_dia = agora_brasil().replace(hour=0, minute=0, second=0, microsecond=0).isoformat()
+        resp = (sb.table(ACEITE_TABELA_HISTORICO).select("id,dados,atualizado_em")
+                .eq("hub", hub).gte("atualizado_em", inicio_dia).order("atualizado_em").execute())
+        ids = {x.get("id") for x in historico}
+        contatos = st.session_state.contatos_por_hub.get(hub, {})
+        for row in resp.data or []:
+            d = row.get("dados")
+            if not isinstance(d, dict) or d.get("id") in ids:
+                continue
+            d = dict(d)
+            d["Telefone"] = buscar_contato_motorista(d.get("Driver", ""), contatos) or ""
+            historico.append(d)
+        historico.sort(key=lambda x: x.get("prazo_iso", ""))
+    except Exception as e:
+        registrar_erro_persistencia(f"Aceite: não consegui carregar o histórico do Supabase: {e}")
+
+
 def render_aceite_rotas(hub):
     html(f'<div class="section-title">📲 Aceite de Rotas - {hub}</div>')
     st.caption("V2: selecione os drivers, monte uma fila e abra cada conversa no WhatsApp Business com a mensagem pronta. O envio é confirmado manualmente no WhatsApp.")
@@ -4382,8 +4686,10 @@ def render_aceite_rotas(hub):
                 if base is None: raise ValueError("Selecione a Base de Drivers.")
                 contatos = carregar_database_arquivo(base)
                 st.session_state.contatos_por_hub[hub] = contatos
-                salvar_estado_persistido(hub)
+                ok_salvo = salvar_estado_persistido(hub)
                 st.success(f"Base carregada: {len(contatos)} drivers com telefone.")
+                if not ok_salvo:
+                    avisar_resultado_salvamento(False, "Base de drivers")
             except Exception as e: st.error(f"Erro ao carregar a base: {e}")
         st.info(f"📱 Base atualmente disponível para {hub}: **{len(st.session_state.contatos_por_hub.get(hub, {}))} contatos**")
 
@@ -4409,6 +4715,7 @@ def render_aceite_rotas(hub):
         st.info("Carregue a Base de Drivers e processe o romaneio para montar os disparos."); return
 
     historico = st.session_state.setdefault(_aceite_hist_key(hub), [])
+    aceite_carregar_historico_supabase(hub, historico)
     agora = agora_brasil()
     enviados = len([x for x in historico if x.get("status") == "Enviado"])
     vencidos = 0
@@ -4459,7 +4766,10 @@ def render_aceite_rotas(hub):
         with b1:
             if st.button("✅ ENVIADO — PRÓXIMO DRIVER", type="primary", use_container_width=True, key=f"aceite_enviado_{hub}_{pos}"):
                 envio = agora_brasil(); prazo = envio + timedelta(hours=1)
-                historico.append({"hub":hub,"Driver":atual.get("Driver",""),"Rota":atual.get("Rota",""),"AT":atual.get("AT",""),"Gaiola":atual.get("Gaiola",""),"Telefone":atual.get("Telefone",""),"enviado_em":envio.strftime("%d/%m/%Y %H:%M"),"prazo":prazo.strftime("%d/%m/%Y %H:%M"),"prazo_iso":prazo.isoformat(),"status":"Enviado","usuario":st.session_state.get("usuario_login","")})
+                item_aceite = ({"id":uuid.uuid4().hex,"hub":hub,"Driver":atual.get("Driver",""),"Rota":atual.get("Rota",""),"AT":atual.get("AT",""),"Gaiola":atual.get("Gaiola",""),"Telefone":atual.get("Telefone",""),"enviado_em":envio.strftime("%d/%m/%Y %H:%M"),"prazo":prazo.strftime("%d/%m/%Y %H:%M"),"prazo_iso":prazo.isoformat(),"status":"Enviado","usuario":st.session_state.get("usuario_login","")})
+                historico.append(item_aceite)
+                if not aceite_salvar_item_supabase(item_aceite) and supabase_configurado():
+                    st.toast("Envio registrado só nesta tela: falha ao gravar no Supabase.", icon="⚠️")
                 st.session_state[_aceite_pos_key(hub)] = pos+1; st.rerun()
         with b2:
             if st.button("⏭️ PULAR", use_container_width=True, key=f"aceite_pular_{hub}_{pos}"):
@@ -4469,13 +4779,13 @@ def render_aceite_rotas(hub):
                 st.session_state.pop(_aceite_fila_key(hub), None); st.session_state.pop(_aceite_pos_key(hub), None); st.rerun()
 
     if historico:
-        st.markdown("#### 5. Histórico desta sessão")
+        st.markdown("#### 5. Histórico de hoje")
         hist_exibir=[]; agora=agora_brasil()
         for x in reversed(historico):
             y=dict(x)
             try: y["Situação"] = "🔴 Prazo encerrado" if datetime.fromisoformat(y.get("prazo_iso","")) < agora else "🟢 Dentro do prazo"
             except Exception: y["Situação"] = y.get("status","")
-            y.pop("prazo_iso", None); hist_exibir.append(y)
+            y.pop("prazo_iso", None); y.pop("id", None); hist_exibir.append(y)
         st.dataframe(hist_exibir, hide_index=True, use_container_width=True)
 
 
@@ -4492,10 +4802,23 @@ CAPTACAO_PRIORITARIOS = ["Baixa Verde", "Passarinho - 02", "Ouro Preto", "Caixa 
 CAPTACAO_SEED = "eNrFXN1u4ziWfhUhN3tTu6BI/fYdbTMOq2UpK9nuTg0GBVXFW+NGyi44zkzvLOZiX2XmYjDPUS+2h1Ysy+KRRDrubaCrHTtIIvL8fec7P3/4n5vH3frPq93H9ePND55HY8+L3t1sVn/5+Pr5pvy6uvnh5n1WCKcQS5HLNHOmCzERhTPhTiGTJb95d/N5+/Xb02q/evxY7j9+3r5s9jc/EPj46eV5v9o93/zwh5v35e5x/dXh+6fvf9/s15+3zr87f4UfzddbZ7L9vIIvx+Vz6YzLdflYOvc7eIXPZuWu3Hx5Kb+tHAlv35fwNXyivjXalo54/raCt9//WZ7/PLy7L18c/rXcrZ628C7dPsM3i135Hw789vF283m1/v7P7/9Q3xuvNvvd1oEfeFo/79XP8q/fyt328AW8OiP4E5/V29l2s1dPWpSbfenMV7vVX6s/Bb98t978SR2KuOrnPu1WL87KSdZfy5s/vrvZbj5t1QVsvnx8vav1dvNxv1a364YxJSRgMf3bu5ZAPEII7RSImPF0IRInEXIunDyb5BJEU7xNHpgQzi+2404agnwPIitb0jIVx/BluXBdnh9rl+XSKPbwy+KZcy8meebwZKk0VzijXM4zs5s6k6W6jNX++7+eMQWcrNQP7bZGEocjuEw7BPMpY9ghxokYibzIUvX0iZhlhVPwdJ4Zi1sXSZ9NnItLNzXNZFqGynf7l52TvGwev+xWG/QjaSTrkNIYuSYaRiF2TTOeywxsYSrUK1xVkS0+cGcmksy5lcldZndd19Ra0FBP11pGaESwkyQiS3k+AXebzSqdPRzF7PlPStqSS1twRuYWB7H+4PApjfEH5+nB1mZZLmfOOMtzIbmTyJnhwyO6cw+n2K8/rVA1wtRRd8k9kQSXtvwC339+fnGq367+9Bc44Wa7cWbll/LpT9//sVI3vFw/lU7+siufzDw9dd32bTIGASD0sdvkiSyU1Vf270wWPAdnD9qQJXIpZM4vcGImQmcuiyNd6Iy6KEJIFjwF7zpa/OdC5PDPyeUIni4DpeW5aUwajj2NIJO9KInvVnsz62NxwPQAS0OCu1ueTpXLgBOJfJ45P/OlVLcvueFRvv8vqNcz+Iiv33brx/JZU0lqZnquz7z2U7ModPFIlyzGvHBG4oPIc3B6PB+DlgBis4Nq52ZgGznO7MzkjFEY0ram0TAMogiVTC7HlVvkyeRwNmHhWk5+EbHu8zhfndvkAIFPmK8JKfaohx7gPZeJsujbnKdjWYyzKyFpc8CLiXQAhzcCyives7I/cHvMpZr9ETfyGQpwlzKVY7konFsI6Nw22dAiiMkTusz19CcEx+GjSGOcPxRzyUEDR/kC/p/yYixnAiBZ/bDO+0Uqs/xy52eXNDUka22EYYhBakpYhIonh2A05s4Izg8vYII8zxdw7HuRm8ck7MSdJ2uo2+mYl6AZBv9pLhU0MaAuKmaeJ4C1j4GgkuvEEn335Awtr4O4JSO8g2CmxddPAErOwZNVhsKIHwWaXwNnHcZ4hsIXEwDdtemCWhx8HHfmuUwnfCIMbwtBc53wD0N2po6bUubpjjt0A9wnzTJZABIfZam85ePX9AK0gKf8okwSk2zjpCelQc6s39EBhs63u93q2ZmWT38+5nG9ONjklmJwDUQ3mDhy0fA2TcREhbc7keZSIcHaG1rk3CbR6zze9cD7S7xEzHwW6IdmoYcGA0gt5T0cVWZTiAc8H2UFt4xZx7iKecWW88OCghnScn1N390IAhyK6X9MRCEPMFI2XR58ANjrjpuierkvv63BpR10flSufy2d5Wr3uDKDDVGoJc0MpAOnwR75J5EsZQEP/uD8KBLAvnNFmBwVsAcnejYpqG58J1vVDa4zg9GIJQwAXJuHIHHsu66LwFU/CDqpxjqnb2R4tqj16owKhdwo9JCTBBRNpX/kP6kkdTFdFHNFq6QTObOnTYeozeHY3MGPIa7f5BIoIBftEogPiS0OW8Em7mqrrqjj6zmqCwGryTldH/yULmzCaNiptjyf3y3yo99aCkiKx/niw1vS4IE8qesCBmi4los3Yk/PNOZNhkR8D5Jw7G4JGuJ/kuBawZQg25lkrwlAHznpdpKT280v22+rTmrtFcKaHIGGhOhHcEmE+wKRy/GPzk8HqHpE9f1YjrWimiE7aHwEcMwuCSKd7PEj3JI5hDfhTEU+U0loukgrlrjpou+zdG7r2WxohG6MZeQK2kYxSP/hGHe23r2s1rtLXK2JZhEvZHq8DGjk47z9Qn6oCxCHusPF1Jsdh2PkRKnLEBULKEX5xCo4QqKTObmA1wHO2TctMXYUJ05lVzP/N1ABRvUJ0VO9ENBfGaud7rm0Gordqg+bpWZGXi4KfV0XQ/AbKIKfKWSTKMCeqrxciW4o2Ptd4N0Zbfflf22/HEojTUjfqH+YF01Onr+mKWpu4iz1PcfImsTv4Y/vWnmFpX0DWNKpLxa5ACM7CrEPo6KZVqQZ3HK3VbCu6Nc4sAEzYEQCNJSzdVVGMABcHdFvgsR4ABrlEP8BQ/L8oSjOMsTqXpTzuz73iRKBb4M/xI0DhlhVZ22IO7LgI7Csup/AojZb+wkTTBB5NNQ5uECVxVHyRaRyyRPnVuR5Ze0KEMyEnNiR0Zd3h6BkXI+rRNKlrn6Lovz28rn6m1eIFMpfTP6Nw6PCW6RcNy8/lb+Ubc/UjBYN3HFyZ8fsqC+EnKnwWTxpcwf3q/Wv6v2zHlRqv4lFFwPVCqMI6UeAZDKKUa2/5wvAMjWrN5d8mpnhfZOoOlh+OumYwdmi0IsiLRugYUzxuilPJ1VvTQ14+i3aG84UTSRAIt9F+GfCPJSJmfCZqqUfob5lDeKkSgaPFniuSxDQ63vExetBafpQKE5l/OoS+1EGHaiWG3htL45CvTOIBcx18UJOLl/rdXcimYvcOZSRi4OsIZEVH0wTpX7qxpJeJwEgjVCD5KobxOsq8UuujiAgCtXkVdUkdA1u/TJumYTUd2lbl1kUMUpwopaDDGYjkU8dsVBRK7PvaamrgIOov9Wy2ORgq0BiIqiIUsSnBMpQ8PQ84cqhpDyZOEtejME2hColHvStExnRN/dC1fGyg3QzkaYbkEjPEz24hQDPE6vq6IF0OzRk5P327w6RKaeAao6SL+kTG24DawEaPUYPkhJ1pDandZVbCHVtYyx0XRT48QlfNDsPZlnOZWGWkeDnbt4MctN2fdv9CbVtHgy2SAJX00/qxX6MepspH+US4HqNXm5lms3n0hKwvzPBxWYXYlq/bXmuGvcOyczkEmOf+VoApTEgp4426vy8sDsXadbssrUrH3RdJWaRnSlB8/hGR6bU09MpqkpJ/ZihkdxaNZwNtyuYOhRb2Yau7j58gPfoQedcHZM3AVyzo8kUBts2OJKY+JTqQTXyI9pZeeCqHfq1saR61qrH1JnyiUju+G9Fdw+0K5m5BisphoGPEBM0ZjSmHUUNkcOFgJGKYi5uuYJVry1ZRgJ1hxpxLLBvl4/CC1nWISB0AXt5SMGH4M071fxH7bvqHg3RxGa/33BAFBGik5CeB/86iwxLOZ5nKo9Z8mQMvkkeXNND/sY+0hP06rMGu0YOwDNBiBBZFDQZ7yKqemTr2YdePENs6w4NJqldgmhBzI7weyXa6ZJ6RT9VhUXPc57qDexUU92bzJRd5cOI9oxCrRTKmGrTRPFdobpTHkSS1L3vNRC2mT94WwnUhjPt7IcYhIn2zSRdOtwS1VE1EJ3tKMacGkzVqZzHrVPAVa2+bPV6zKFKY+YmaKT7QdenHp5kP61+ddLV7r8dvnnclY8reIpn+PqXg16+wVe8qcUqgmPos32AvmIXLRmLRBaHgRPu3MLXP5+0144QsWgb8twwJFTPLyOGD3VNxcPygCvUABJAidskywFIyNQAVWhXbgdkXT1JYV5ECRoY7yCMq7aIJLt/DRxiouaQCjO6xYokjQIKz6c/G+3oOakHqEeAtou5bYOo+RyqkY8wOCB1WUgQyosR2jN+NOPzO7EwIKjd4da6weqQ+QyrzjFZVIkJ9f3Q0xMqD5Qg7DBpuAqe88X7zIac1Z+y9rJnRXdjj8oYC/WmX3hwiiPLqsxzJPROBPM1uj0HOKO3tbUG4BPaFQsaRbHn9kzQTxQ7azuA9abnpHEcER0Ie0GEO7QZX+SHHrXDA18yC4yF4pY2Xdy1YXBgyG3iWFdAFhDPx1u4C9W+rQrXAOq4XSWOJ4nZM7kxMvnhgY1HvfVBoeZcH5xUJgelybPxnWGJy4ApwOsZb9K2kJFQyytpGMVw/2j4lNOs6pc1GBulv13ahWrfW5OxMzv4/0/NGoUM3d6G87bfpr+gRdn1ZXlHz9Gd7b21JUFt9oj1qjPzQry9bZyIpWzQBNy55/JnbshumRKvupwbQj27al1LTBCuT+JYJ7IgbHl4pafqaVe916ICWD2dGK1Q0JJXbUHnbSa1kSL6fHbeoy62DNOmm6tzOAadZD23k4YYBmtwLetGpnRshg67+vHM2xaNGQaLiU3Xi71An1oD+2HE710x0oB5g0V495qciTXdYVP/boi/q6RiOa0yOJvXUMkLOG0aYks3IFwHeBPFKwE8XcjkTuQz4bwXeZbKWdbo/7totKe936rhHgwWW5z5kJbhGUwytvhM1A00RGu6l8JQt/QI2dRrXI8smtc62pyHxsLryDo0MdNGFiY0hqsmT7BWgyjoWLE0htT+uODlUEn58Bt5CxPQQHw31BkiALgs7mVhcq6WaB0LQamYG7bkXHU22SAt6Ju369yRYHBxhIVhiKCtoAN4qAT0kC0r7q8qils1+aBdEfrZTC7FSC1Y5CNaDRHS7104ctwrI9Nqxv86HN3A+J7Z4MnFrR6EBZGnF5Ij6uEzTNUEf105PqTghaGYTVPwwGXIaiOIgWGI81IZ5NwJaCAYbjq9k2DEv1e5llDiUgxouSEeqBWTIZwZH9/xSXYsZwLasi49/55LYgiJg5AiPWnEJx0DijxNuSNmMpH80JGw5NmxQmfKKZjziGaNV/3tR0aOJaLMQydNUbc5eVC90Wreei5TkTzUKZszV5vxDMnxOlXrgGhXyrksmyGNMFU/SB/efzPARDbwlDEnMpA5GtkCI/o+OUZDEqA0rlJ+KV77lQ5ToRMF14tFca2dbBrIGPQKvVvcTgD7LKexTomRVRnDC2ZNe7LdIGREC/KE+CHr7QM98LYDjXwtA7ywf7N/cxF2icNGaNuk1r0wzr7rinpBoBPnlIX4sr66egEJaQpRMHPGfHaf2U+vGALr4ZZSq1yt10Jq8gvfFd0xmYq0StgOahLXjeFFh3Nx3FGMPMA51Vpwf1rMeaiQ/34LWU18bERdhBl1WeyjEP5uMVVrISsTPzXrFmpSphp+fvuAzOBSEAtcHsURox4yZgXBxe9eaqJxOzaLjQ0GjTUu4hRr7TdpkYCAe0A8BoGTdx0RsNJRfgd4LMfcurfkjCo5P3RvIaYDblwJ96Dr3QZ4SqMaQhBoK0gZ5PcsQuOgrMrehRhx1d/e4At7h4S93pDY37dhz5rYd6wog/IhH9FdhgJsnWNo+bFPY4D57shNtH7+nnqb5U6/t656NbgxCNy+HkvAPomP1txS8dCc2LNZvdu13szkKeMA66hTbWz4qGy2mCZcQYzR647g1+U+Nr7SYh21yRFCSBmoHrThc7S1EfQQHvjk5I9sjM0Y/4WDySz0Q31FnGqawK3o2BRYjf/ZdwSaeuGutSNGtx/4rp6vEdfD227Eslp4V1eWrZb4WM7BwOOxGFs+TH2KNzyrNhSuJpjVfm9+YXNWb8mzb6OhfappMKJrnx1d0QvGajdSW+MhrWHE70DUMhVSEXnVckyr+79eBhzFaqoCQZAu8wLSsxFILQlp131n2SK3XVk9tMrGxNkELERWrQJyCdAAlC9GIi2O7XCv42p2im+hmCY7SkMae+Hf/vh/ayy0zw=="
 
 
+class _CaptConexao(_capt_sqlite.Connection):
+    """Conexão que, ao sair do 'with', confirma E fecha (antes ficava aberta até o GC)."""
+    def __exit__(self, exc_type, exc, tb):
+        try:
+            return super().__exit__(exc_type, exc, tb)
+        finally:
+            self.close()
+
+
 def captacao_conectar():
-    con = _capt_sqlite.connect(str(CAPTACAO_DB_PATH), timeout=15)
+    con = _capt_sqlite.connect(str(CAPTACAO_DB_PATH), timeout=15, factory=_CaptConexao)
     con.row_factory = _capt_sqlite.Row
     con.execute("PRAGMA busy_timeout=15000")
+    try:
+        con.execute("PRAGMA journal_mode=WAL")
+    except Exception:
+        pass
     con.execute("""CREATE TABLE IF NOT EXISTS drivers (
         driver_id INTEGER PRIMARY KEY, nome TEXT NOT NULL, ats INTEGER NOT NULL DEFAULT 0,
         clusters TEXT NOT NULL DEFAULT '[]', onboarding INTEGER,
@@ -4532,12 +4855,138 @@ def captacao_clusters_unicos(valores):
     return list(unicos.values())
 
 
-def captacao_importar_registros(registros):
+CAPTACAO_TABELA_DRIVERS = "captacao_drivers"
+CAPTACAO_TABELA_ACOMP = "captacao_acompanhamento"
+_UTC = ZoneInfo("UTC")
+
+
+def _capt_parse_iso(valor):
+    try:
+        d = datetime.fromisoformat(str(valor or "").replace("Z", "+00:00"))
+        return d if d.tzinfo else d.replace(tzinfo=FUSO_BRASIL)
+    except Exception:
+        return datetime(1970, 1, 1, tzinfo=_UTC)
+
+
+def _capt_supabase_paginado(tabela, coluna_ordem, filtros=None, tamanho=1000):
+    """Lê a tabela inteira em páginas (o Supabase devolve no máximo 1000 linhas por consulta)."""
+    sb = get_supabase()
+    if not sb:
+        return None
+    linhas, inicio = [], 0
+    while True:
+        q = sb.table(tabela).select("*")
+        for k, v in (filtros or {}).items():
+            q = q.eq(k, v)
+        lote = q.order(coluna_ordem).range(inicio, inicio + tamanho - 1).execute().data or []
+        linhas.extend(lote)
+        if len(lote) < tamanho:
+            return linhas
+        inicio += tamanho
+
+
+def captacao_espelhar_drivers(linhas):
+    sb = get_supabase()
+    if not sb or not linhas:
+        return False
+    try:
+        for i in range(0, len(linhas), 500):
+            sb.table(CAPTACAO_TABELA_DRIVERS).upsert(linhas[i:i + 500], on_conflict="driver_id").execute()
+        return True
+    except Exception as e:
+        registrar_erro_persistencia(f"Captação: falha ao espelhar a base de motoristas no Supabase: {e}")
+        return False
+
+
+def captacao_restaurar_drivers_supabase():
+    """Recria o SQLite local a partir do Supabase (ex.: depois de um reinício do servidor)."""
+    if not supabase_configurado():
+        return 0
+    try:
+        linhas = _capt_supabase_paginado(CAPTACAO_TABELA_DRIVERS, "driver_id")
+    except Exception as e:
+        registrar_erro_persistencia(f"Captação: falha ao restaurar motoristas do Supabase: {e}")
+        return 0
+    if not linhas:
+        return 0
+    n = 0
+    with captacao_conectar() as con:
+        for r in linhas:
+            try:
+                clusters = r.get("clusters")
+                if not isinstance(clusters, str):
+                    clusters = json.dumps(clusters or [], ensure_ascii=False)
+                con.execute("""INSERT OR REPLACE INTO drivers(driver_id,nome,ats,clusters,onboarding,atualizado_em)
+                    VALUES(?,?,?,?,?,?)""",
+                    (int(r["driver_id"]), str(r.get("nome") or ""), int(r.get("ats") or 0), clusters,
+                     r.get("onboarding"), str(r.get("atualizado_em") or agora_brasil().isoformat())))
+                n += 1
+            except Exception:
+                continue
+    return n
+
+
+def captacao_espelhar_acompanhamento(linhas):
+    sb = get_supabase()
+    if not sb or not linhas:
+        return False
+    try:
+        for i in range(0, len(linhas), 500):
+            sb.table(CAPTACAO_TABELA_ACOMP).upsert(linhas[i:i + 500], on_conflict="hub,driver_id").execute()
+        return True
+    except Exception as e:
+        registrar_erro_persistencia(f"Captação: falha ao gravar acompanhamento no Supabase: {e}")
+        return False
+
+
+def captacao_sincronizar_acompanhamento(hub, forcar=False):
+    """Mescla SQLite local <-> Supabase para o hub. Vence o registro mais recente; o que só existe
+    (ou é mais novo) de um lado é copiado para o outro. Limitado a 1 consulta a cada 30 s por sessão."""
+    if not supabase_configurado():
+        return
+    chave_ts = f"_capt_sync_ts_{hub}"
+    if not forcar and time.time() - st.session_state.get(chave_ts, 0) < 30:
+        return
+    st.session_state[chave_ts] = time.time()
+    try:
+        remotos = _capt_supabase_paginado(CAPTACAO_TABELA_ACOMP, "driver_id", {"hub": hub})
+        if remotos is None:
+            return
+        rem = {int(r["driver_id"]): r for r in remotos}
+        enviar = []
+        with captacao_conectar() as con:
+            locais = {r["driver_id"]: dict(r) for r in
+                      con.execute("SELECT * FROM acompanhamento WHERE hub=?", (hub,)).fetchall()}
+            for did, r in rem.items():
+                loc = locais.get(did)
+                status = r.get("status")
+                if status not in CAPTACAO_STATUS:
+                    continue
+                if loc is None or _capt_parse_iso(r.get("atualizado_em")) > _capt_parse_iso(loc["atualizado_em"]):
+                    con.execute("""INSERT INTO acompanhamento(hub,driver_id,status,observacao,atualizado_em)
+                        VALUES(?,?,?,?,?) ON CONFLICT(hub,driver_id) DO UPDATE SET
+                        status=excluded.status, observacao=excluded.observacao,
+                        atualizado_em=excluded.atualizado_em""",
+                        (hub, did, status, str(r.get("observacao") or "")[:500],
+                         str(r.get("atualizado_em") or agora_brasil().isoformat())))
+            for did, loc in locais.items():
+                r = rem.get(did)
+                if r is None or _capt_parse_iso(loc["atualizado_em"]) > _capt_parse_iso(r.get("atualizado_em")):
+                    enviar.append({"hub": hub, "driver_id": did, "status": loc["status"],
+                                   "observacao": loc["observacao"], "atualizado_em": loc["atualizado_em"]})
+        if enviar:
+            captacao_espelhar_acompanhamento(enviar)
+    except Exception as e:
+        registrar_erro_persistencia(f"Captação: falha ao sincronizar acompanhamento: {e}")
+
+
+def captacao_importar_registros(registros, espelhar=True):
     if not isinstance(registros, list):
         raise ValueError("JSON inválido: a lista de motoristas não foi encontrada.")
     if len(registros) > 10000:
         raise ValueError("Arquivo excede 10.000 registros por importação.")
     n = 0
+    espelho = []
     with captacao_conectar() as con:
         for d in registros:
             if not isinstance(d, dict):
@@ -4556,36 +5005,52 @@ def captacao_importar_registros(registros):
                 onboarding = int(onboarding) if onboarding is not None else None
             except (TypeError, ValueError):
                 onboarding = None
+            agora_iso = agora_brasil().isoformat()
             con.execute("""INSERT INTO drivers(driver_id,nome,ats,clusters,onboarding,atualizado_em)
                 VALUES(?,?,?,?,?,?) ON CONFLICT(driver_id) DO UPDATE SET
                 nome=excluded.nome, ats=excluded.ats, clusters=excluded.clusters,
                 onboarding=excluded.onboarding, atualizado_em=excluded.atualizado_em""",
-                (did,nome,ats,json.dumps(clusters,ensure_ascii=False),onboarding,agora_brasil().isoformat()))
+                (did, nome, ats, json.dumps(clusters, ensure_ascii=False), onboarding, agora_iso))
+            espelho.append({"driver_id": did, "nome": nome, "ats": ats, "clusters": clusters,
+                            "onboarding": onboarding, "atualizado_em": agora_iso})
             n += 1
+    if espelhar and espelho and supabase_configurado():
+        captacao_espelhar_drivers(espelho)
     return n
 
 
 def captacao_dados_iniciais():
     with captacao_conectar() as con:
         qtd = con.execute("SELECT COUNT(*) FROM drivers").fetchone()[0]
-    if not qtd:
-        try:
-            registros = json.loads(_capt_zlib.decompress(base64.b64decode(CAPTACAO_SEED)).decode("utf-8"))
-            captacao_importar_registros(registros)
-        except Exception as exc:
-            safe_log(f"Falha ao carregar amostra inicial de captação: {exc}")
+    if qtd:
+        return
+    # Servidor reiniciado? Recupera do Supabase antes de recorrer à amostra embutida.
+    if captacao_restaurar_drivers_supabase():
+        return
+    try:
+        registros = json.loads(_capt_zlib.decompress(base64.b64decode(CAPTACAO_SEED)).decode("utf-8"))
+        captacao_importar_registros(registros, espelhar=False)
+    except Exception as exc:
+        registrar_aviso("Captação", f"Falha ao carregar a amostra inicial de motoristas: {exc}", nivel="aviso")
 
 
 def captacao_salvar_status(hub, driver_id, status, observacao):
+    """Grava local e no Supabase. Retorna 'nuvem', 'local' (Supabase não configurado) ou 'falha'."""
     if status not in CAPTACAO_STATUS:
         raise ValueError("Status inválido")
     agora = agora_brasil().isoformat()
+    obs = str(observacao).strip()[:500]
     with captacao_conectar() as con:
         con.execute("""INSERT INTO acompanhamento(hub,driver_id,status,observacao,atualizado_em)
             VALUES(?,?,?,?,?) ON CONFLICT(hub,driver_id) DO UPDATE SET
             status=excluded.status, observacao=excluded.observacao,
             atualizado_em=excluded.atualizado_em""",
-            (hub,int(driver_id),status,str(observacao).strip()[:500],agora))
+            (hub, int(driver_id), status, obs, agora))
+    if not supabase_configurado():
+        return "local"
+    ok = captacao_espelhar_acompanhamento([{"hub": hub, "driver_id": int(driver_id), "status": status,
+                                            "observacao": obs, "atualizado_em": agora}])
+    return "nuvem" if ok else "falha"
 
 
 # =========================================================
@@ -4715,6 +5180,7 @@ def render_captacao_drivers(hub):
         st.error(f"Não foi possível abrir a base de captação: {exc}")
         return
 
+    captacao_sincronizar_acompanhamento(hub)
     captacao_render_sincronizacao(hub)
 
     with st.expander("📥 Atualizar a base de motoristas (JSON do SPX)"):
@@ -4815,11 +5281,16 @@ def render_captacao_drivers(hub):
         status = st.selectbox("Status da captação", CAPTACAO_STATUS, index=CAPTACAO_STATUS.index(driver["status"]) if driver["status"] in CAPTACAO_STATUS else 0)
         observacao = st.text_area("Observação operacional (não inclua telefone, CPF ou outros dados pessoais)", value=driver["observacao"], max_chars=500)
         if st.form_submit_button("💾 Salvar acompanhamento", type="primary"):
-            captacao_salvar_status(hub,driver["driver_id"],status,observacao)
-            st.success("Acompanhamento salvo neste ambiente.")
+            resultado = captacao_salvar_status(hub,driver["driver_id"],status,observacao)
+            if resultado == "nuvem":
+                st.toast("Acompanhamento salvo na nuvem.", icon="✅")
+            elif resultado == "local":
+                st.toast("Salvo só neste servidor (Supabase não configurado).", icon="⚠️")
+            else:
+                st.toast("Salvo só neste servidor: falha ao gravar no Supabase (veja os avisos).", icon="❌")
             st.rerun()
     st.info("Para obter o telefone, abra o cadastro individual no SPX e utilize a visualização autorizada. Nenhum número é coletado em lote nesta versão.")
-    st.caption("Armazenamento atual: SQLite local (captacao_drivers.sqlite3). Em hospedagem na nuvem com disco temporário, os registros de acompanhamento podem ser perdidos em reinicializações; para uso multiusuário, migre esta tabela para o Supabase com políticas de acesso por hub.")
+    st.caption("Armazenamento: SQLite local (cache rápido) espelhado no Supabase (tabelas captacao_drivers e captacao_acompanhamento)." if supabase_configurado() else "⚠️ Supabase não configurado: os registros ficam só no SQLite local e são perdidos quando o servidor reinicia.")
 
 
 # =========================================================
@@ -4856,6 +5327,8 @@ else:
         titulo=f"Dashboard {hub_atual}",
         subtitulo=f"Performance operacional em tempo real do hub {hub_atual}."
     )
+
+    mostrar_alerta_persistencia(hub_atual)
 
     # Enquanto esta sessão do navegador estiver aberta, verifica a agenda a cada minuto.
     render_motor_atualizacao_automatica(hub_atual)
