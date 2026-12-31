@@ -1704,10 +1704,6 @@ def calcular_taxa_esperada_entrega(rota, horas_meta=8):
 
 
 
-LIMITE_SEM_BAIXA_ALERTA_MIN = 30
-LIMITE_SEM_BAIXA_CRITICO_MIN = 60
-
-
 def formatar_hora_curta(texto):
     """'30/12/2026 08:02:11' -> '08:02' (hoje) ou '29/12 08:02' (outro dia). Texto inválido volta como veio."""
     try:
@@ -1719,21 +1715,8 @@ def formatar_hora_curta(texto):
     return dt.strftime("%d/%m %H:%M")
 
 
-def formatar_duracao_curta(minutos):
-    minutos = int(max(minutos, 0))
-    if minutos < 60:
-        return f"{minutos} min"
-    return f"{minutos // 60}h {minutos % 60:02d}min"
-
-
-def formatar_duracao_compacta(minutos):
-    """Para células estreitas: 23 -> '23m'; 76 -> '1h16'."""
-    minutos = int(max(minutos, 0))
-    return f"{minutos}m" if minutos < 60 else f"{minutos // 60}h{minutos % 60:02d}"
-
-
 def calcular_indicadores_rota(rota, agora=None):
-    """Indicadores da rota para o detalhe: status, tempo sem baixa, ritmo e previsão de término.
+    """Indicadores da rota para o detalhe: status, ritmo e previsão de término.
     Tudo que depende de dado ausente volta None (a tela mostra '-' em vez de inventar valor)."""
     agora = agora or agora_brasil()
 
@@ -1745,7 +1728,6 @@ def calcular_indicadores_rota(rota, agora=None):
 
     total, entregues = _int("Total"), _int("Entregues")
     pendentes, onhold = _int("Pendentes"), _int("On Hold")
-    primeira, ultima = _int("Primeira Baixa"), _int("Última Baixa")
     concluida = bool(rota.get("Rota Concluida V2", False)) or (total > 0 and pendentes == 0 and onhold == 0 and entregues >= total)
 
     bipada = parse_hora_bipada_texto(rota.get("Hora Bipada", ""))
@@ -1758,10 +1740,6 @@ def calcular_indicadores_rota(rota, agora=None):
     else:
         status = "Em rota"
 
-    min_sem_baixa = None
-    if ultima and status == "Em rota":
-        min_sem_baixa = max((agora - _hora_brasil_de_epoch(ultima)).total_seconds() / 60, 0)
-
     ritmo_hora = previsao = None
     if bipada and status == "Em rota" and entregues > 0:
         horas = (agora - bipada).total_seconds() / 3600
@@ -1770,18 +1748,9 @@ def calcular_indicadores_rota(rota, agora=None):
             if pendentes > 0 and ritmo_hora > 0:
                 previsao = agora + timedelta(hours=pendentes / ritmo_hora)
 
-    if min_sem_baixa is not None and pendentes > 0 and min_sem_baixa >= LIMITE_SEM_BAIXA_CRITICO_MIN:
-        alerta = "critico"
-    elif min_sem_baixa is not None and pendentes > 0 and min_sem_baixa >= LIMITE_SEM_BAIXA_ALERTA_MIN:
-        alerta = "atencao"
-    else:
-        alerta = None
-
     return {
         "status": status, "concluida": concluida, "bipada": bipada,
-        "primeira_baixa": _hora_brasil_de_epoch(primeira) if primeira else None,
-        "ultima_baixa": _hora_brasil_de_epoch(ultima) if ultima else None,
-        "min_sem_baixa": min_sem_baixa, "ritmo_hora": ritmo_hora, "previsao": previsao, "alerta": alerta,
+        "ritmo_hora": ritmo_hora, "previsao": previsao,
         "pendentes": pendentes, "onhold": onhold, "entregues": entregues, "total": total,
     }
 
@@ -2249,138 +2218,91 @@ def get_com_retry(url, headers, timeout=15, tentativas=2):
 
 
 
-# Campos que a API pode usar para o horário da baixa (entrega) de um pacote, do mais ao menos específico.
-_CHAVES_HORARIO_BAIXA = [
-    "delivered_time", "delivery_time", "complete_time", "completed_time",
-    "finish_time", "finished_time", "pod_time", "signed_time", "sign_time",
-    "status_update_time", "update_time", "mtime",
-]
+# ---------------------------------------------------------------------------
+# Mapa da rota: coordenadas dos pacotes, buscadas só ao abrir a rota (nada é gravado)
+# ---------------------------------------------------------------------------
+MAPA_APENAS_GESTAO = True   # coordenadas de entrega são dados pessoais; mude para False para liberar a todos os usuários
 
-
-def _para_epoch(valor):
-    """Converte número (segundos ou milissegundos) ou texto de data em epoch (segundos). 0 se inválido."""
-    if valor in (None, "", 0, "0"):
-        return 0
-    try:
-        n = float(valor)
-        if n > 1e12:
-            n /= 1000
-        return int(n) if n > 946684800 else 0  # ignora valores anteriores ao ano 2000
-    except (TypeError, ValueError):
-        pass
-    texto = str(valor).strip()
-    for formato in ("%Y-%m-%d %H:%M:%S", "%d/%m/%Y %H:%M:%S", "%Y-%m-%dT%H:%M:%S"):
-        try:
-            return int(datetime.strptime(texto, formato).replace(tzinfo=FUSO_BRASIL).timestamp())
-        except ValueError:
-            continue
-    return 0
-
-
-# Comparação por palavra inteira: "assigned_time" NÃO pode casar com "sign" (era o bug da versão anterior).
-_PALAVRAS_BAIXA = {"deliver", "delivered", "delivery", "complete", "completed", "finish", "finished",
-                   "pod", "sign", "signed", "signature"}
-_PALAVRAS_TEMPO = {"time", "at", "date", "ts", "timestamp"}
+_PALAVRAS_LAT = {"lat", "latitude"}
+_PALAVRAS_LNG = {"lng", "lon", "long", "longitude"}
+_PALAVRAS_ORIGEM = {"pickup", "pick", "sender", "seller", "shipper", "warehouse", "hub", "station",
+                    "origin", "from", "driver", "rider", "courier", "current"}
+_PALAVRAS_DESTINO = {"receiver", "recipient", "deliver", "delivery", "dest", "destination",
+                     "buyer", "customer", "drop", "dropoff", "to", "consignee"}
+_PALAVRAS_ENDERECO = {"lat", "lng", "lon", "long", "latitude", "longitude", "coord", "coords", "coordinate",
+                      "coordinates", "geo", "location", "address", "addr", "gps"}
 
 
 def _palavras_da_chave(chave):
-    """'deliveredTime' / 'delivered_time' -> {'delivered', 'time'}"""
+    """'receiverLat' / 'receiver_lat' / 'address.lat' -> {'receiver', 'lat'} (palavras inteiras, minúsculas)."""
     texto = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", str(chave))
     return {p for p in re.split(r"[^a-z0-9]+", texto.lower()) if p}
 
 
-_PALAVRAS_LOCAL = {"lat", "lng", "lon", "long", "latitude", "longitude", "coord", "coords", "coordinate", "coordinates", "geo", "location"}
-
-
-def campos_com_cara_de_horario(pacote, agora_epoch=None, janela_dias=3):
-    """Nomes dos campos do pacote cujo valor parece um horário recente (qualquer nome, para o diagnóstico)."""
-    if not isinstance(pacote, dict):
-        return []
-    agora_epoch = agora_epoch or int(time.time())
+def _campos_achatados(dados, prefixo="", nivel=0):
+    """[(caminho, valor)] dos campos simples de um dict, descendo até 2 níveis de dicts aninhados."""
     achados = []
-    for chave, valor in pacote.items():
-        epoch = _para_epoch(valor)
-        if epoch and agora_epoch - janela_dias * 86400 <= epoch <= agora_epoch + 86400:
-            achados.append(str(chave))
+    if not isinstance(dados, dict):
+        return achados
+    for chave, valor in dados.items():
+        caminho = f"{prefixo}.{chave}" if prefixo else str(chave)
+        if isinstance(valor, dict) and nivel < 2:
+            achados.extend(_campos_achatados(valor, caminho, nivel + 1))
+        elif not isinstance(valor, (dict, list)):
+            achados.append((caminho, valor))
     return achados
 
 
-def extrair_horario_baixa(pacote):
-    """Retorna (epoch, nome_do_campo) do horário da baixa do pacote; (0, "") se a API não trouxe."""
+def _para_coordenada(valor, limite):
+    """Número válido de coordenada (aceita texto e micrograus), senão None."""
+    if valor in (None, "", True, False):
+        return None
+    try:
+        n = float(valor)
+    except (TypeError, ValueError):
+        return None
+    if 1000 < abs(n) <= limite * 1e6:  # micrograus (ex.: -8050000 = -8,05°); valores pequenos e inválidos não são convertidos
+        n /= 1e6
+    return n if abs(n) <= limite else None
+
+
+def extrair_coordenadas(pacote):
+    """(lat, lng, campo_lat, campo_lng) do ponto de ENTREGA do pacote, ou None se não houver."""
     if not isinstance(pacote, dict):
-        return 0, ""
-    for chave in _CHAVES_HORARIO_BAIXA:
-        epoch = _para_epoch(pacote.get(chave))
-        if epoch:
-            return epoch, chave
-    for chave, valor in pacote.items():
-        palavras = _palavras_da_chave(chave)
-        if palavras & _PALAVRAS_BAIXA and palavras & _PALAVRAS_TEMPO:
-            epoch = _para_epoch(valor)
-            if epoch:
-                return epoch, str(chave)
-    return 0, ""
+        return None
+    grupos = {}
+    for caminho, valor in _campos_achatados(pacote):
+        palavras = _palavras_da_chave(caminho)
+        if palavras & _PALAVRAS_LAT:
+            tipo = "lat"
+        elif palavras & _PALAVRAS_LNG:
+            tipo = "lng"
+        else:
+            continue
+        prefixo = frozenset(palavras - _PALAVRAS_LAT - _PALAVRAS_LNG)
+        grupos.setdefault(prefixo, {})[tipo] = (valor, caminho)
+
+    melhor = None
+    for prefixo, par in grupos.items():
+        if "lat" not in par or "lng" not in par or prefixo & _PALAVRAS_ORIGEM:
+            continue
+        lat = _para_coordenada(par["lat"][0], 90)
+        lng = _para_coordenada(par["lng"][0], 180)
+        if lat is None or lng is None or (abs(lat) < 1e-6 and abs(lng) < 1e-6):
+            continue
+        pontos = 2 if prefixo & _PALAVRAS_DESTINO else 1
+        if melhor is None or pontos > melhor[0]:
+            melhor = (pontos, lat, lng, par["lat"][1], par["lng"][1])
+    return None if melhor is None else melhor[1:]
 
 
-def _hora_brasil_de_epoch(epoch):
-    return datetime.fromtimestamp(int(epoch), tz=ZoneInfo("UTC")).astimezone(FUSO_BRASIL)
+def nomes_campos_localizacao(pacote):
+    """NOMES (nunca valores) dos campos do pacote que parecem localização ou endereço."""
+    return [c for c, _ in _campos_achatados(pacote) if _palavras_da_chave(c) & _PALAVRAS_ENDERECO]
 
 
-def buscar_metricas_pacotes_por_at(curl_auth, at):
-    base_url = base_url_do_curl(curl_auth)
-    _, headers, _ = parse_curl(curl_auth)
-    total = entregues = onhold = pendentes_status = 0
-    baixas = []
-    campo_horario = ""
-    campos_tempo = []
-    count = 200
-    for pagina in range(1, 50):
-        url = f"{base_url}/spx_delivery/admin/assignment/assignment_task/detail/order/search?pageno={pagina}&count={count}&assignment_task_id={at}"
-        resp = get_com_retry(url, headers, timeout=15, tentativas=2)
-        pacotes = extrair_lista_pacotes(resp.json())
-        if not pacotes:
-            break
-        for pacote in pacotes:
-            status = extrair_status_pacote(pacote)
-            total += 1
-            if not campos_tempo and isinstance(pacote, dict):
-                campos_tempo = campos_com_cara_de_horario(pacote)[:12] or [str(k) for k in pacote if "time" in str(k).lower()][:12]
-            if status_pacote_eh_entregue(status):
-                entregues += 1
-                epoch_baixa, campo = extrair_horario_baixa(pacote)
-                if epoch_baixa:
-                    baixas.append(epoch_baixa)
-                    campo_horario = campo_horario or campo
-            elif pacote_tem_ocorrencia(pacote) or status_pacote_eh_onhold(status):
-                onhold += 1
-            elif status_pacote_eh_pendente(status):
-                pendentes_status += 1
-        if len(pacotes) < count:
-            break
-
-    # Regra operacional: tudo que não foi entregue nem On Hold fica pendente.
-    # Isso evita que status não mapeados sumam do fechamento da rota.
-    pendentes = max(total - entregues - onhold, 0)
-    performance = entregues / total if total else 0
-    baixas_por_hora = {}
-    for epoch_baixa in baixas:
-        hora = _hora_brasil_de_epoch(epoch_baixa).strftime("%H")
-        baixas_por_hora[hora] = baixas_por_hora.get(hora, 0) + 1
-    return {
-        "Total": total, "Entregues": entregues, "On Hold": onhold, "Pendentes": pendentes,
-        "Performance": performance, "Performance %": f"{performance * 100:.1f}%",
-        # guardamos só o resumo (não a lista de pacotes) para não inflar o que vai ao Supabase
-        "Primeira Baixa": min(baixas) if baixas else 0,
-        "Última Baixa": max(baixas) if baixas else 0,
-        "Baixas por Hora": baixas_por_hora,
-        "Campo Horário Baixa": campo_horario,
-        "Campos Tempo Pacote": campos_tempo,
-    }
-
-
-
-def diagnosticar_pacotes_at(curl_auth, at):
-    """Diagnóstico do horário de baixa de uma AT. Devolve só contagens e NOMES de campos (nada pessoal)."""
+def listar_pacotes_at(curl_auth, at):
+    """Todos os pacotes (dicts brutos) de uma AT, paginando."""
     base_url = base_url_do_curl(curl_auth)
     _, headers, _ = parse_curl(curl_auth)
     pacotes, count = [], 200
@@ -2392,37 +2314,96 @@ def diagnosticar_pacotes_at(curl_auth, at):
         pacotes.extend(lote)
         if len(lote) < count:
             break
+    return pacotes
 
-    entregues = com_horario = 0
-    campos_usados, campos_preenchidos, status_vistos, campos_local = {}, {}, {}, {}
+
+def buscar_pontos_rota(curl_auth, at):
+    """Pontos do mapa da AT: [{lat, lon, situacao}] + diagnóstico de campos (só nomes)."""
+    pacotes = listar_pacotes_at(curl_auth, at)
+    pontos, sem_coordenadas = [], 0
     for pacote in pacotes:
-        if isinstance(pacote, dict):
-            for chave in pacote:
-                if _palavras_da_chave(chave) & _PALAVRAS_LOCAL or any(t in str(chave).lower() for t in ("latitude", "longitude", "coord")):
-                    campos_local[str(chave)] = campos_local.get(str(chave), 0) + 1
+        coord = extrair_coordenadas(pacote)
+        if not coord:
+            sem_coordenadas += 1
+            continue
+        status = extrair_status_pacote(pacote)
+        if status_pacote_eh_entregue(status):
+            situacao = "Entregue"
+        elif pacote_tem_ocorrencia(pacote) or status_pacote_eh_onhold(status):
+            situacao = "On Hold"
+        else:
+            situacao = "Pendente"
+        pontos.append({"lat": coord[0], "lon": coord[1], "situacao": situacao})
+    primeiro = pacotes[0] if pacotes and isinstance(pacotes[0], dict) else {}
+    return {
+        "pontos": pontos, "sem_coordenadas": sem_coordenadas, "total": len(pacotes),
+        "campos_localizacao": nomes_campos_localizacao(primeiro)[:20],
+        "campos_pacote": [c for c, _ in _campos_achatados(primeiro)][:60],
+    }
+
+
+@st.cache_data(ttl=180, show_spinner=False)
+def _pontos_rota_em_cache(hub, at, _curl_auth):
+    # _curl_auth (com "_") fica fora da chave do cache: o cookie nunca vira chave. As coordenadas ficam só na memória por 3 min.
+    return buscar_pontos_rota(_curl_auth, at)
+
+
+def buscar_metricas_pacotes_por_at(curl_auth, at):
+    base_url = base_url_do_curl(curl_auth)
+    _, headers, _ = parse_curl(curl_auth)
+    total = entregues = onhold = pendentes_status = 0
+    count = 200
+    for pagina in range(1, 50):
+        url = f"{base_url}/spx_delivery/admin/assignment/assignment_task/detail/order/search?pageno={pagina}&count={count}&assignment_task_id={at}"
+        resp = get_com_retry(url, headers, timeout=15, tentativas=2)
+        pacotes = extrair_lista_pacotes(resp.json())
+        if not pacotes:
+            break
+        for pacote in pacotes:
+            status = extrair_status_pacote(pacote)
+            total += 1
+            if status_pacote_eh_entregue(status):
+                entregues += 1
+            elif pacote_tem_ocorrencia(pacote) or status_pacote_eh_onhold(status):
+                onhold += 1
+            elif status_pacote_eh_pendente(status):
+                pendentes_status += 1
+        if len(pacotes) < count:
+            break
+
+    # Regra operacional: tudo que não foi entregue nem On Hold fica pendente.
+    # Isso evita que status não mapeados sumam do fechamento da rota.
+    pendentes = max(total - entregues - onhold, 0)
+    performance = entregues / total if total else 0
+    return {"Total": total, "Entregues": entregues, "On Hold": onhold, "Pendentes": pendentes, "Performance": performance, "Performance %": f"{performance * 100:.1f}%"}
+
+
+def diagnosticar_pacotes_at(curl_auth, at):
+    """Diagnóstico do mapa de uma AT. Devolve só contagens e NOMES de campos (nunca coordenadas ou endereços)."""
+    pacotes = listar_pacotes_at(curl_auth, at)
+    com_coord = 0
+    campos_usados, campos_local, status_vistos = {}, {}, {}
+    for pacote in pacotes:
+        coord = extrair_coordenadas(pacote)
+        if coord:
+            com_coord += 1
+            chave = f"{coord[2]} / {coord[3]}"
+            campos_usados[chave] = campos_usados.get(chave, 0) + 1
+        for nome in nomes_campos_localizacao(pacote):
+            campos_local[nome] = campos_local.get(nome, 0) + 1
         status = extrair_status_pacote(pacote)
         rotulo = str(status[0]) if status else "?"
         status_vistos[rotulo] = status_vistos.get(rotulo, 0) + 1
-        if not status_pacote_eh_entregue(status):
-            continue
-        entregues += 1
-        epoch, campo = extrair_horario_baixa(pacote)
-        if epoch:
-            com_horario += 1
-            campos_usados[campo] = campos_usados.get(campo, 0) + 1
-        for chave in campos_com_cara_de_horario(pacote):
-            campos_preenchidos[chave] = campos_preenchidos.get(chave, 0) + 1
 
     def _texto(contagem):
         return ", ".join(f"{k} ×{v}" for k, v in sorted(contagem.items(), key=lambda kv: -kv[1])) or "-"
 
     return {
-        "AT": at, "Pacotes": len(pacotes), "Entregues": entregues,
-        "Entregues com horário": com_horario, "Entregues sem horário": entregues - com_horario,
-        "Campo usado": _texto(campos_usados),
-        "Campos com horário nos entregues": _texto(campos_preenchidos),
-        "Status dos pacotes": _texto(status_vistos),
+        "AT": at, "Pacotes": len(pacotes),
+        "Com coordenadas": com_coord, "Sem coordenadas": len(pacotes) - com_coord,
+        "Campos lidos (lat / lng)": _texto(campos_usados),
         "Campos de localização (só nomes)": _texto(campos_local),
+        "Status dos pacotes": _texto(status_vistos),
     }
 
 
@@ -3216,8 +3197,6 @@ def ordenar_rotas(rotas, campo_ordenacao, ordem_desc):
         rotas_exibicao.sort(key=lambda x: float(x.get("Performance", 0)), reverse=ordem_desc)
     elif campo_ordenacao == "Hora Bipada":
         rotas_exibicao.sort(key=lambda x: str(x.get("Hora Bipada", "")), reverse=ordem_desc)
-    elif campo_ordenacao == "Última baixa":
-        rotas_exibicao.sort(key=lambda x: int(x.get("Última Baixa") or 0), reverse=ordem_desc)
     elif campo_ordenacao == "Motorista":
         rotas_exibicao.sort(key=lambda x: str(x.get("Motorista", "")), reverse=ordem_desc)
     elif campo_ordenacao == "Janela":
@@ -3320,6 +3299,7 @@ def _linha_tempo_item(titulo, valor, destaque=""):
 @_dialogo_detalhes
 def detalhes_at(rota):
     ind = calcular_indicadores_rota(rota)
+    hub_atual = st.session_state.get("hub", "LPE-12")
     classe_status = {"Em rota": "chip-info", "Concluída": "chip-ok"}.get(ind["status"], "chip-warn")
     janela = _escapar_html(str(rota.get("Janela", "-")))
 
@@ -3330,11 +3310,6 @@ def detalhes_at(rota):
         unsafe_allow_html=True,
     )
 
-    if ind["alerta"]:
-        texto = (f"Sem baixa há {formatar_duracao_curta(ind['min_sem_baixa'])} e ainda restam "
-                 f"{ind['pendentes']} pendente(s). Vale contatar o motorista.")
-        (st.error if ind["alerta"] == "critico" else st.warning)(texto)
-
     c1, c2, c3, c4 = st.columns(4)
     c1.metric("Entregues", f"{ind['entregues']}/{ind['total']}")
     c2.metric("Pendentes", ind["pendentes"])
@@ -3342,49 +3317,24 @@ def detalhes_at(rota):
     c4.metric("Performance", rota.get("Performance %", "0.0%"))
     st.markdown(render_barra_percentual(calcular_percentual_progresso(rota), f"Esperado: {_esperada(rota)}"), unsafe_allow_html=True)
 
-    # ---- linha do tempo ----
-    def _hm(dt):
-        return dt.strftime("%H:%M") if dt else "-"
+    # ---- mapa da rota ----
+    if not MAPA_APENAS_GESTAO or usuario_logado_eh_gestao():
+        st.markdown("#### 🗺️ Mapa da rota")
+        _renderizar_mapa_rota(hub_atual, rota)
 
-    itens = [
-        _linha_tempo_item("Rota atribuída", _escapar_html(str(rota.get("Hora Atribuição", "-")))),
-        _linha_tempo_item("Primeira baixa", _hm(ind["primeira_baixa"])),
-    ]
-    if ind["ultima_baixa"]:
-        extra = f' <small>(há {formatar_duracao_curta(ind["min_sem_baixa"])})</small>' if ind["min_sem_baixa"] is not None else ""
-        itens.append(_linha_tempo_item("Última baixa", f'{_hm(ind["ultima_baixa"])}{extra}',
-                                       {"critico": "bad", "atencao": "warn"}.get(ind["alerta"], "ok")))
-    else:
-        itens.append(_linha_tempo_item("Última baixa", "-"))
+    # ---- linha do tempo ----
+    itens = [_linha_tempo_item("Rota atribuída", _escapar_html(str(rota.get("Hora Atribuição", "-"))))]
     if ind["status"] == "Concluída":
         concluido = rota.get("Complete Time V2")
         itens.append(_linha_tempo_item("Rota concluída", _escapar_html(epoch_para_data(concluido)) if concluido else "Sim", "ok"))
     elif ind["previsao"]:
-        itens.append(_linha_tempo_item("Previsão de conclusão", f'~{_hm(ind["previsao"])}', "info"))
+        itens.append(_linha_tempo_item("Previsão de conclusão", f'~{ind["previsao"].strftime("%H:%M")}', "info"))
     st.markdown("#### 🕒 Linha do tempo")
     st.markdown('<div class="det-timeline">' + "".join(itens) + "</div>", unsafe_allow_html=True)
 
     if ind["ritmo_hora"] is not None:
         st.caption(f"Ritmo médio: {ind['ritmo_hora']:.1f} entregas/hora desde que a rota foi bipada. "
                    "A previsão considera só os pendentes (On Hold fica de fora).")
-
-    # ---- baixas por hora ----
-    por_hora = rota.get("Baixas por Hora") or {}
-    if por_hora:
-        st.markdown("#### 📈 Baixas por hora")
-        horas_com_baixa = sorted(int(h) for h in por_hora)
-        maximo = max(por_hora.values()) or 1
-        barras = ""
-        for h in range(horas_com_baixa[0], horas_com_baixa[-1] + 1):  # inclui horas sem baixa (valor 0)
-            qtd = por_hora.get(f"{h:02d}", 0)
-            barras += (f'<div class="det-bar"><span class="det-bar-v">{qtd}</span>'
-                       f'<div class="det-bar-fill {"vazia" if not qtd else ""}" style="height:{max(qtd / maximo * 100, 3):.0f}%"></div>'
-                       f'<span class="det-bar-h">{h:02d}h</span></div>')
-        st.markdown(f'<div class="det-bars">{barras}</div>', unsafe_allow_html=True)
-    elif ind["entregues"] > 0 and not ind["ultima_baixa"] and ind["status"] != "Aguardando bipar":
-        campos = rota.get("Campos Tempo Pacote") or []
-        st.info("Ainda não há horário de baixa guardado para esta rota. Atualize o hub; se continuar assim, a API não devolve o horário nos pacotes. "
-                + (f"Campos de horário que a API devolveu: {', '.join(campos)}." if campos else "A API não devolveu nenhum campo de horário nos pacotes."))
 
     # ---- dados da rota ----
     st.markdown("#### 🧭 Dados da rota")
@@ -3398,12 +3348,51 @@ def detalhes_at(rota):
         f'<div class="det-cell"><span>{_escapar_html(k)}</span><b>{_escapar_html(str(v if v not in (None, "") else "-"))}</b></div>'
         for k, v in campos_rota) + "</div>", unsafe_allow_html=True)
 
-    if rota.get("Campo Horário Baixa"):
-        st.caption(f"Horário da baixa lido do campo `{rota['Campo Horário Baixa']}` da API.")
-
-    link_wpp = montar_link_whatsapp(st.session_state.get("hub", "LPE-12"), rota)
+    link_wpp = montar_link_whatsapp(hub_atual, rota)
     if link_wpp:
         st.markdown(f'<a class="wpp-button" href="{link_wpp}" target="_blank">WhatsApp</a>', unsafe_allow_html=True)
+
+
+def _renderizar_mapa_rota(hub, rota):
+    cfg = st.session_state.config_por_hub.get(hub, config_default())
+    curl = str(cfg.get("bash_list", "") or "").strip()
+    if not curl:
+        st.info("Configure o Bash LIST/AUTH deste hub para ver o mapa.")
+        return
+    try:
+        with st.spinner("Carregando pontos da rota..."):
+            dados = _pontos_rota_em_cache(hub, rota["AT"], curl)
+    except Exception as e:
+        registrar_aviso("Mapa", f"Não foi possível carregar o mapa da {rota['AT']}: {e}", hub=hub, nivel="aviso",
+                        dica="Verifique se o cookie/Bash LIST do hub ainda é válido e tente abrir a rota de novo.")
+        st.warning("Não foi possível carregar os pontos da rota agora. Tente abrir de novo em instantes.")
+        return
+
+    pontos = dados["pontos"]
+    if not pontos:
+        st.info("A API de pacotes não devolveu coordenadas para esta rota, então não dá para desenhar o mapa.")
+        with st.expander("Campos que a API devolveu (só os nomes)"):
+            st.code(", ".join(dados["campos_pacote"]) or "-")
+        return
+
+    cores = {"Entregue": "#22c55e", "Pendente": "#ee4d2d", "On Hold": "#f59e0b"}
+    contagem = {k: sum(1 for p in pontos if p["situacao"] == k) for k in cores}
+    st.markdown(
+        '<div class="mapa-legenda">' + "".join(
+            f'<span><i style="background:{cores[k]}"></i>{k}s: <b>{contagem[k]}</b></span>' if k != "On Hold"
+            else f'<span><i style="background:{cores[k]}"></i>On Hold: <b>{contagem[k]}</b></span>' for k in cores) + "</div>",
+        unsafe_allow_html=True,
+    )
+    tabela = {"lat": [p["lat"] for p in pontos], "lon": [p["lon"] for p in pontos],
+              "color": [cores[p["situacao"]] for p in pontos], "size": [18] * len(pontos)}
+    for argumentos in ({"color": "color", "size": "size", "height": 380}, {"color": "color", "size": "size"}, {}):
+        try:  # versões antigas do Streamlit não aceitam todos os parâmetros
+            st.map(tabela, latitude="lat", longitude="lon", **argumentos)
+            break
+        except TypeError:
+            continue
+    if dados["sem_coordenadas"]:
+        st.caption(f"{dados['sem_coordenadas']} de {dados['total']} pacotes vieram sem coordenadas e não aparecem no mapa.")
 
 
 def gerar_dataframe_ranking(rotas):
@@ -3840,16 +3829,16 @@ def render_dashboard_hub(hub):
         html('<div class="section-title">Lista de ATs do Hub</div>')
         col_ord1, col_ord2 = st.columns([2, 1])
         with col_ord1:
-            campo_ordenacao = st.selectbox("Ordenar por", ["Progresso", "Taxa esperada", "Hora Bipada", "Última baixa", "Motorista", "Janela", "AT", "Total", "Entregues", "Pendentes"], index=0, key=f"ordenar_{hub}")
+            campo_ordenacao = st.selectbox("Ordenar por", ["Progresso", "Taxa esperada", "Hora Bipada", "Motorista", "Janela", "AT", "Total", "Entregues", "Pendentes"], index=0, key=f"ordenar_{hub}")
         with col_ord2:
             ordem_desc = st.toggle("Decrescente", value=True, key=f"ordem_{hub}")
         rotas_exibicao = ordenar_rotas(rotas_hub, campo_ordenacao, ordem_desc)
-        COLUNAS_ATS = [1.9, 0.9, 3.0, 1.7, 1.8, 2.7, 2.3, 1.4, 1.5]
-        for col, titulo in zip(st.columns(COLUNAS_ATS), ["AT", "Janela", "Motorista", "Hora bipada", "Última baixa", "Progresso", "Taxa esperada", "Ação", "WhatsApp"]):
+        COLUNAS_ATS = [1.9, 0.9, 3.6, 1.7, 3.0, 2.6, 1.4, 1.5]
+        for col, titulo in zip(st.columns(COLUNAS_ATS), ["AT", "Janela", "Motorista", "Hora bipada", "Progresso", "Taxa esperada", "Ação", "WhatsApp"]):
             with col:
                 html(f'<div class="ats-header-cell center">{titulo}</div>')
         for i, rota in enumerate(rotas_exibicao):
-            c_at, c_janela, c_motorista, c_hora, c_baixa, c_prog, c_esperada, c_btn, c_wpp = st.columns(COLUNAS_ATS)
+            c_at, c_janela, c_motorista, c_hora, c_prog, c_esperada, c_btn, c_wpp = st.columns(COLUNAS_ATS)
             progresso_percentual = calcular_percentual_progresso(rota)
             taxa_esperada = calcular_taxa_esperada_entrega(rota)
             progresso_texto = f'{int(rota.get("Entregues") or 0)}/{int(rota.get("Total") or 0)}'
@@ -3857,14 +3846,6 @@ def render_dashboard_hub(hub):
             with c_janela: html(f'<div class="ats-cell center">{rota.get("Janela", "-")}</div>')
             with c_motorista: html(f'<div class="ats-cell">{rota["Motorista"] or "Sem motorista"}</div>')
             with c_hora: html(f'<div class="ats-cell hora">{formatar_hora_curta(rota["Hora Bipada"])}</div>')
-            with c_baixa:
-                ind_linha = calcular_indicadores_rota(rota)
-                if ind_linha["ultima_baixa"]:
-                    classe_baixa = {"critico": "bad", "atencao": "warn"}.get(ind_linha["alerta"], "")
-                    sufixo = f'<small>{formatar_duracao_compacta(ind_linha["min_sem_baixa"])}</small>' if ind_linha["min_sem_baixa"] is not None else ""
-                    html(f'<div class="ats-cell baixa {classe_baixa}">{ind_linha["ultima_baixa"].strftime("%H:%M")}{sufixo}</div>')
-                else:
-                    html('<div class="ats-cell baixa"><span class="expected-empty">-</span></div>')
             with c_prog: html(f'<div class="ats-cell">{render_barra_percentual(progresso_percentual, progresso_texto)}</div>')
             with c_esperada:
                 html('<div class="ats-cell"><span class="expected-empty">-</span></div>' if taxa_esperada is None else f'<div class="ats-cell expected-progress">{render_barra_percentual(taxa_esperada, "8h")}</div>')
@@ -4170,9 +4151,6 @@ def executar_atualizacao_hub(
         etapa(76, "📊 Calculando métricas operacionais")
         for at, metricas in metricas_lote.items():
             rota = mapa_v2[at]
-            for _campo_baixa, _padrao in (("Primeira Baixa", 0), ("Última Baixa", 0), ("Baixas por Hora", {}),
-                                          ("Campo Horário Baixa", ""), ("Campos Tempo Pacote", [])):
-                rota[_campo_baixa] = metricas.get(_campo_baixa, _padrao)
 
             if bool(rota.get("Rota Concluida V2", False)):
                 try:
@@ -4348,35 +4326,32 @@ def render_painel_saude_sistema(hub, local="dash"):
         else:
             st.info("Ainda não há histórico de atualizações para este hub.")
 
-        st.markdown("##### 🔎 Diagnóstico do horário de baixa")
-        rotas_hub = st.session_state.get("rotas_por_hub", {}).get(hub, []) or []
-        sem_horario = [r["AT"] for r in rotas_hub if int(r.get("Entregues") or 0) > 0 and not int(r.get("Última Baixa") or 0)]
-        com_horario_ats = [r["AT"] for r in rotas_hub if int(r.get("Última Baixa") or 0)]
-        st.caption(f"{len(com_horario_ats)} rota(s) com horário de baixa guardado e {len(sem_horario)} com entregas mas sem horário. "
-                   "Se a atualização foi feita antes desta versão, rode **Atualizar** de novo antes de diagnosticar.")
-        todas_ats = [r["AT"] for r in rotas_hub]
-        padrao = (sem_horario[:3] + com_horario_ats[:2]) if rotas_hub else []
-        escolhidas = st.multiselect("ATs para diagnosticar (até 12)", todas_ats, default=padrao, max_selections=12, key=f"diag_ats_{hub}_{local}")
-        if st.button("Rodar diagnóstico", key=f"diag_btn_{hub}_{local}", disabled=not escolhidas or not list_ok):
-            resultados, falhas = [], {}
-            with st.spinner("Consultando os pacotes das ATs escolhidas..."):
-                with ThreadPoolExecutor(max_workers=4) as executor:
-                    futuros = {executor.submit(diagnosticar_pacotes_at, cfg.get("bash_list", ""), at): at for at in escolhidas}
-                    for futuro in as_completed(futuros):
-                        try:
-                            resultados.append(futuro.result())
-                        except Exception as e:
-                            falhas[futuros[futuro]] = str(e)
-            st.session_state[f"diag_res_{hub}"] = (sorted(resultados, key=lambda r: r["AT"]), falhas)
-        if st.session_state.get(f"diag_res_{hub}"):
-            resultados, falhas = st.session_state[f"diag_res_{hub}"]
-            if resultados:
-                if pd is not None:
-                    st.dataframe(pd.DataFrame(resultados), use_container_width=True, hide_index=True)
-                else:
-                    st.table(resultados)
-            for at, erro in falhas.items():
-                st.error(f"{at}: {erro}")
+        if usuario_logado_eh_gestao():
+            st.markdown("##### 🔎 Diagnóstico do mapa")
+            rotas_hub = st.session_state.get("rotas_por_hub", {}).get(hub, []) or []
+            todas_ats = [r["AT"] for r in rotas_hub]
+            st.caption("Mostra se a API de pacotes devolve coordenadas e quais campos usa. Só nomes de campos e contagens aparecem aqui.")
+            escolhidas = st.multiselect("ATs para diagnosticar (até 12)", todas_ats, default=todas_ats[:3], max_selections=12, key=f"diag_ats_{hub}_{local}")
+            if st.button("Rodar diagnóstico", key=f"diag_btn_{hub}_{local}", disabled=not escolhidas or not list_ok):
+                resultados, falhas = [], {}
+                with st.spinner("Consultando os pacotes das ATs escolhidas..."):
+                    with ThreadPoolExecutor(max_workers=4) as executor:
+                        futuros = {executor.submit(diagnosticar_pacotes_at, cfg.get("bash_list", ""), at): at for at in escolhidas}
+                        for futuro in as_completed(futuros):
+                            try:
+                                resultados.append(futuro.result())
+                            except Exception as e:
+                                falhas[futuros[futuro]] = str(e)
+                st.session_state[f"diag_res_{hub}"] = (sorted(resultados, key=lambda r: r["AT"]), falhas)
+            if st.session_state.get(f"diag_res_{hub}"):
+                resultados, falhas = st.session_state[f"diag_res_{hub}"]
+                if resultados:
+                    if pd is not None:
+                        st.dataframe(pd.DataFrame(resultados), use_container_width=True, hide_index=True)
+                    else:
+                        st.table(resultados)
+                for at, erro in falhas.items():
+                    st.error(f"{at}: {erro}")
 
 
 def _executar_tick_automatico(hub):
