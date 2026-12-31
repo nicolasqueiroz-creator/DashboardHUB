@@ -2218,136 +2218,6 @@ def get_com_retry(url, headers, timeout=15, tentativas=2):
 
 
 
-# ---------------------------------------------------------------------------
-# Mapa da rota: coordenadas dos pacotes, buscadas só ao abrir a rota (nada é gravado)
-# ---------------------------------------------------------------------------
-MAPA_APENAS_GESTAO = True   # coordenadas de entrega são dados pessoais; mude para False para liberar a todos os usuários
-
-_PALAVRAS_LAT = {"lat", "latitude"}
-_PALAVRAS_LNG = {"lng", "lon", "long", "longitude"}
-_PALAVRAS_ORIGEM = {"pickup", "pick", "sender", "seller", "shipper", "warehouse", "hub", "station",
-                    "origin", "from", "driver", "rider", "courier", "current"}
-_PALAVRAS_DESTINO = {"receiver", "recipient", "deliver", "delivery", "dest", "destination",
-                     "buyer", "customer", "drop", "dropoff", "to", "consignee"}
-_PALAVRAS_ENDERECO = {"lat", "lng", "lon", "long", "latitude", "longitude", "coord", "coords", "coordinate",
-                      "coordinates", "geo", "location", "address", "addr", "gps"}
-
-
-def _palavras_da_chave(chave):
-    """'receiverLat' / 'receiver_lat' / 'address.lat' -> {'receiver', 'lat'} (palavras inteiras, minúsculas)."""
-    texto = re.sub(r"(?<=[a-z0-9])(?=[A-Z])", "_", str(chave))
-    return {p for p in re.split(r"[^a-z0-9]+", texto.lower()) if p}
-
-
-def _campos_achatados(dados, prefixo="", nivel=0):
-    """[(caminho, valor)] dos campos simples de um dict, descendo até 2 níveis de dicts aninhados."""
-    achados = []
-    if not isinstance(dados, dict):
-        return achados
-    for chave, valor in dados.items():
-        caminho = f"{prefixo}.{chave}" if prefixo else str(chave)
-        if isinstance(valor, dict) and nivel < 2:
-            achados.extend(_campos_achatados(valor, caminho, nivel + 1))
-        elif not isinstance(valor, (dict, list)):
-            achados.append((caminho, valor))
-    return achados
-
-
-def _para_coordenada(valor, limite):
-    """Número válido de coordenada (aceita texto e micrograus), senão None."""
-    if valor in (None, "", True, False):
-        return None
-    try:
-        n = float(valor)
-    except (TypeError, ValueError):
-        return None
-    if 1000 < abs(n) <= limite * 1e6:  # micrograus (ex.: -8050000 = -8,05°); valores pequenos e inválidos não são convertidos
-        n /= 1e6
-    return n if abs(n) <= limite else None
-
-
-def extrair_coordenadas(pacote):
-    """(lat, lng, campo_lat, campo_lng) do ponto de ENTREGA do pacote, ou None se não houver."""
-    if not isinstance(pacote, dict):
-        return None
-    grupos = {}
-    for caminho, valor in _campos_achatados(pacote):
-        palavras = _palavras_da_chave(caminho)
-        if palavras & _PALAVRAS_LAT:
-            tipo = "lat"
-        elif palavras & _PALAVRAS_LNG:
-            tipo = "lng"
-        else:
-            continue
-        prefixo = frozenset(palavras - _PALAVRAS_LAT - _PALAVRAS_LNG)
-        grupos.setdefault(prefixo, {})[tipo] = (valor, caminho)
-
-    melhor = None
-    for prefixo, par in grupos.items():
-        if "lat" not in par or "lng" not in par or prefixo & _PALAVRAS_ORIGEM:
-            continue
-        lat = _para_coordenada(par["lat"][0], 90)
-        lng = _para_coordenada(par["lng"][0], 180)
-        if lat is None or lng is None or (abs(lat) < 1e-6 and abs(lng) < 1e-6):
-            continue
-        pontos = 2 if prefixo & _PALAVRAS_DESTINO else 1
-        if melhor is None or pontos > melhor[0]:
-            melhor = (pontos, lat, lng, par["lat"][1], par["lng"][1])
-    return None if melhor is None else melhor[1:]
-
-
-def nomes_campos_localizacao(pacote):
-    """NOMES (nunca valores) dos campos do pacote que parecem localização ou endereço."""
-    return [c for c, _ in _campos_achatados(pacote) if _palavras_da_chave(c) & _PALAVRAS_ENDERECO]
-
-
-def listar_pacotes_at(curl_auth, at):
-    """Todos os pacotes (dicts brutos) de uma AT, paginando."""
-    base_url = base_url_do_curl(curl_auth)
-    _, headers, _ = parse_curl(curl_auth)
-    pacotes, count = [], 200
-    for pagina in range(1, 50):
-        url = f"{base_url}/spx_delivery/admin/assignment/assignment_task/detail/order/search?pageno={pagina}&count={count}&assignment_task_id={at}"
-        lote = extrair_lista_pacotes(get_com_retry(url, headers, timeout=15, tentativas=2).json())
-        if not lote:
-            break
-        pacotes.extend(lote)
-        if len(lote) < count:
-            break
-    return pacotes
-
-
-def buscar_pontos_rota(curl_auth, at):
-    """Pontos do mapa da AT: [{lat, lon, situacao}] + diagnóstico de campos (só nomes)."""
-    pacotes = listar_pacotes_at(curl_auth, at)
-    pontos, sem_coordenadas = [], 0
-    for pacote in pacotes:
-        coord = extrair_coordenadas(pacote)
-        if not coord:
-            sem_coordenadas += 1
-            continue
-        status = extrair_status_pacote(pacote)
-        if status_pacote_eh_entregue(status):
-            situacao = "Entregue"
-        elif pacote_tem_ocorrencia(pacote) or status_pacote_eh_onhold(status):
-            situacao = "On Hold"
-        else:
-            situacao = "Pendente"
-        pontos.append({"lat": coord[0], "lon": coord[1], "situacao": situacao})
-    primeiro = pacotes[0] if pacotes and isinstance(pacotes[0], dict) else {}
-    return {
-        "pontos": pontos, "sem_coordenadas": sem_coordenadas, "total": len(pacotes),
-        "campos_localizacao": nomes_campos_localizacao(primeiro)[:20],
-        "campos_pacote": [c for c, _ in _campos_achatados(primeiro)][:60],
-    }
-
-
-@st.cache_data(ttl=180, show_spinner=False)
-def _pontos_rota_em_cache(hub, at, _curl_auth):
-    # _curl_auth (com "_") fica fora da chave do cache: o cookie nunca vira chave. As coordenadas ficam só na memória por 3 min.
-    return buscar_pontos_rota(_curl_auth, at)
-
-
 def buscar_metricas_pacotes_por_at(curl_auth, at):
     base_url = base_url_do_curl(curl_auth)
     _, headers, _ = parse_curl(curl_auth)
@@ -2376,35 +2246,6 @@ def buscar_metricas_pacotes_por_at(curl_auth, at):
     pendentes = max(total - entregues - onhold, 0)
     performance = entregues / total if total else 0
     return {"Total": total, "Entregues": entregues, "On Hold": onhold, "Pendentes": pendentes, "Performance": performance, "Performance %": f"{performance * 100:.1f}%"}
-
-
-def diagnosticar_pacotes_at(curl_auth, at):
-    """Diagnóstico do mapa de uma AT. Devolve só contagens e NOMES de campos (nunca coordenadas ou endereços)."""
-    pacotes = listar_pacotes_at(curl_auth, at)
-    com_coord = 0
-    campos_usados, campos_local, status_vistos = {}, {}, {}
-    for pacote in pacotes:
-        coord = extrair_coordenadas(pacote)
-        if coord:
-            com_coord += 1
-            chave = f"{coord[2]} / {coord[3]}"
-            campos_usados[chave] = campos_usados.get(chave, 0) + 1
-        for nome in nomes_campos_localizacao(pacote):
-            campos_local[nome] = campos_local.get(nome, 0) + 1
-        status = extrair_status_pacote(pacote)
-        rotulo = str(status[0]) if status else "?"
-        status_vistos[rotulo] = status_vistos.get(rotulo, 0) + 1
-
-    def _texto(contagem):
-        return ", ".join(f"{k} ×{v}" for k, v in sorted(contagem.items(), key=lambda kv: -kv[1])) or "-"
-
-    return {
-        "AT": at, "Pacotes": len(pacotes),
-        "Com coordenadas": com_coord, "Sem coordenadas": len(pacotes) - com_coord,
-        "Campos lidos (lat / lng)": _texto(campos_usados),
-        "Campos de localização (só nomes)": _texto(campos_local),
-        "Status dos pacotes": _texto(status_vistos),
-    }
 
 
 def buscar_metricas_em_lote(curl_auth, mapa_v2, max_workers=20):
@@ -3317,11 +3158,6 @@ def detalhes_at(rota):
     c4.metric("Performance", rota.get("Performance %", "0.0%"))
     st.markdown(render_barra_percentual(calcular_percentual_progresso(rota), f"Esperado: {_esperada(rota)}"), unsafe_allow_html=True)
 
-    # ---- mapa da rota ----
-    if not MAPA_APENAS_GESTAO or usuario_logado_eh_gestao():
-        st.markdown("#### 🗺️ Mapa da rota")
-        _renderizar_mapa_rota(hub_atual, rota)
-
     # ---- linha do tempo ----
     itens = [_linha_tempo_item("Rota atribuída", _escapar_html(str(rota.get("Hora Atribuição", "-"))))]
     if ind["status"] == "Concluída":
@@ -3351,48 +3187,6 @@ def detalhes_at(rota):
     link_wpp = montar_link_whatsapp(hub_atual, rota)
     if link_wpp:
         st.markdown(f'<a class="wpp-button" href="{link_wpp}" target="_blank">WhatsApp</a>', unsafe_allow_html=True)
-
-
-def _renderizar_mapa_rota(hub, rota):
-    cfg = st.session_state.config_por_hub.get(hub, config_default())
-    curl = str(cfg.get("bash_list", "") or "").strip()
-    if not curl:
-        st.info("Configure o Bash LIST/AUTH deste hub para ver o mapa.")
-        return
-    try:
-        with st.spinner("Carregando pontos da rota..."):
-            dados = _pontos_rota_em_cache(hub, rota["AT"], curl)
-    except Exception as e:
-        registrar_aviso("Mapa", f"Não foi possível carregar o mapa da {rota['AT']}: {e}", hub=hub, nivel="aviso",
-                        dica="Verifique se o cookie/Bash LIST do hub ainda é válido e tente abrir a rota de novo.")
-        st.warning("Não foi possível carregar os pontos da rota agora. Tente abrir de novo em instantes.")
-        return
-
-    pontos = dados["pontos"]
-    if not pontos:
-        st.info("A API de pacotes não devolveu coordenadas para esta rota, então não dá para desenhar o mapa.")
-        with st.expander("Campos que a API devolveu (só os nomes)"):
-            st.code(", ".join(dados["campos_pacote"]) or "-")
-        return
-
-    cores = {"Entregue": "#22c55e", "Pendente": "#ee4d2d", "On Hold": "#f59e0b"}
-    contagem = {k: sum(1 for p in pontos if p["situacao"] == k) for k in cores}
-    st.markdown(
-        '<div class="mapa-legenda">' + "".join(
-            f'<span><i style="background:{cores[k]}"></i>{k}s: <b>{contagem[k]}</b></span>' if k != "On Hold"
-            else f'<span><i style="background:{cores[k]}"></i>On Hold: <b>{contagem[k]}</b></span>' for k in cores) + "</div>",
-        unsafe_allow_html=True,
-    )
-    tabela = {"lat": [p["lat"] for p in pontos], "lon": [p["lon"] for p in pontos],
-              "color": [cores[p["situacao"]] for p in pontos], "size": [18] * len(pontos)}
-    for argumentos in ({"color": "color", "size": "size", "height": 380}, {"color": "color", "size": "size"}, {}):
-        try:  # versões antigas do Streamlit não aceitam todos os parâmetros
-            st.map(tabela, latitude="lat", longitude="lon", **argumentos)
-            break
-        except TypeError:
-            continue
-    if dados["sem_coordenadas"]:
-        st.caption(f"{dados['sem_coordenadas']} de {dados['total']} pacotes vieram sem coordenadas e não aparecem no mapa.")
 
 
 def gerar_dataframe_ranking(rotas):
@@ -4325,33 +4119,6 @@ def render_painel_saude_sistema(hub, local="dash"):
                 st.table(linhas)
         else:
             st.info("Ainda não há histórico de atualizações para este hub.")
-
-        if usuario_logado_eh_gestao():
-            st.markdown("##### 🔎 Diagnóstico do mapa")
-            rotas_hub = st.session_state.get("rotas_por_hub", {}).get(hub, []) or []
-            todas_ats = [r["AT"] for r in rotas_hub]
-            st.caption("Mostra se a API de pacotes devolve coordenadas e quais campos usa. Só nomes de campos e contagens aparecem aqui.")
-            escolhidas = st.multiselect("ATs para diagnosticar (até 12)", todas_ats, default=todas_ats[:3], max_selections=12, key=f"diag_ats_{hub}_{local}")
-            if st.button("Rodar diagnóstico", key=f"diag_btn_{hub}_{local}", disabled=not escolhidas or not list_ok):
-                resultados, falhas = [], {}
-                with st.spinner("Consultando os pacotes das ATs escolhidas..."):
-                    with ThreadPoolExecutor(max_workers=4) as executor:
-                        futuros = {executor.submit(diagnosticar_pacotes_at, cfg.get("bash_list", ""), at): at for at in escolhidas}
-                        for futuro in as_completed(futuros):
-                            try:
-                                resultados.append(futuro.result())
-                            except Exception as e:
-                                falhas[futuros[futuro]] = str(e)
-                st.session_state[f"diag_res_{hub}"] = (sorted(resultados, key=lambda r: r["AT"]), falhas)
-            if st.session_state.get(f"diag_res_{hub}"):
-                resultados, falhas = st.session_state[f"diag_res_{hub}"]
-                if resultados:
-                    if pd is not None:
-                        st.dataframe(pd.DataFrame(resultados), use_container_width=True, hide_index=True)
-                    else:
-                        st.table(resultados)
-                for at, erro in falhas.items():
-                    st.error(f"{at}: {erro}")
 
 
 def _executar_tick_automatico(hub):
