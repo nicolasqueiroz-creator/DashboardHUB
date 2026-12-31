@@ -722,16 +722,16 @@ div[data-testid="stMetricValue"] * {
     overflow: hidden;
 }
 
-.fill {
+.progress-bg > .fill {
     height: 100%;
     border-radius: 999px;
     transition: width .4s ease;
 }
 
-.fill.red        { background: linear-gradient(90deg, #ef233c, #ff4058); }
-.fill.green-bar  { background: linear-gradient(90deg, #22c55e, #16a34a); }
-.fill.orange-bar { background: linear-gradient(90deg, #ffb000, #ff5a00); }
-.fill.blue-bar   { background: linear-gradient(90deg, #0066ff, #2f7dff); }
+.progress-bg > .fill.red        { background: linear-gradient(90deg, #ef233c, #ff4058); }
+.progress-bg > .fill.green-bar  { background: linear-gradient(90deg, #22c55e, #16a34a); }
+.progress-bg > .fill.orange-bar { background: linear-gradient(90deg, #ffb000, #ff5a00); }
+.progress-bg > .fill.blue-bar   { background: linear-gradient(90deg, #0066ff, #2f7dff); }
 
 .progress-info {
     display: flex;
@@ -1378,13 +1378,13 @@ button, input, textarea, select, [data-testid="stTab"] { font-family: var(--font
 
 /* barras de progresso */
 .progress-bg, .route-progress-bg, .meta-progress-bg { height: 10px; border-radius: 999px; background: var(--bar-track); }
-.fill, .route-progress-fill, .meta-progress-fill {
+.progress-bg > .fill, .route-progress-fill, .meta-progress-fill {
     border-radius: 999px;
     box-shadow: 0 0 14px rgba(255, 90, 0, .35);
 }
-.fill.green-bar { box-shadow: 0 0 14px rgba(34, 197, 94, .35); }
-.fill.blue-bar  { box-shadow: 0 0 14px rgba(47, 125, 255, .35); }
-.fill.red       { box-shadow: 0 0 14px rgba(239, 35, 60, .4); }
+.progress-bg > .fill.green-bar { box-shadow: 0 0 14px rgba(34, 197, 94, .35); }
+.progress-bg > .fill.blue-bar  { box-shadow: 0 0 14px rgba(47, 125, 255, .35); }
+.progress-bg > .fill.red       { box-shadow: 0 0 14px rgba(239, 35, 60, .4); }
 
 /* chips de status com ponto luminoso */
 .status, .chip-ok, .chip-warn, .chip-bad, .chip-info {
@@ -1513,11 +1513,6 @@ input:focus, textarea:focus {
     letter-spacing: -.03em;
     padding: 0 8px !important;
 }
-.ats-cell.hora, .ats-cell.baixa { white-space: nowrap; justify-content: flex-start; gap: 8px; }
-.ats-cell.baixa small { font-size: 10.5px; font-weight: 600; color: var(--text-faint); font-family: var(--font-ui); }
-.ats-cell.baixa.warn { color: var(--warn) !important; border-color: rgba(245, 158, 11, .45); }
-.ats-cell.baixa.bad  { color: var(--bad) !important;  border-color: rgba(239, 68, 68, .55); background: var(--bad-bg); }
-.ats-cell.baixa.warn small, .ats-cell.baixa.bad small { color: inherit; }
 
 /* seletor (selectbox): um único contorno, usando os tokens do tema */
 [data-baseweb="select"] { background: transparent !important; border: none !important; box-shadow: none !important; }
@@ -1579,13 +1574,7 @@ input:focus, textarea:focus {
 
 div[data-testid="stDialog"] [role="dialog"] { background: var(--solid); border: 1px solid var(--border); border-radius: var(--radius-lg); }
 
-/* gráfico de baixas por hora (HTML próprio: segue o tema e mostra horas sem baixa) */
-.det-bars { display: flex; align-items: flex-end; gap: 6px; height: 150px; padding: 8px 4px 0; margin-bottom: 14px; overflow-x: auto; }
-.det-bar { flex: 1 0 34px; max-width: 70px; height: 100%; display: flex; flex-direction: column; justify-content: flex-end; align-items: stretch; gap: 4px; text-align: center; }
-.det-bar-fill { background: linear-gradient(180deg, #ff5a00, #ee4d2d); border-radius: 8px 8px 3px 3px; min-height: 3px; box-shadow: 0 0 14px rgba(238, 77, 45, .3); }
-.det-bar-fill.vazia { background: var(--bar-track); box-shadow: none; }
-.det-bar-v { font-family: var(--font-mono); font-size: 12px; font-weight: 700; color: var(--text); }
-.det-bar-h { font-size: 11px; font-weight: 600; color: var(--text-faint); }
+
 
 /* o diálogo é renderizado fora de .stApp: cores de texto próprias para o tema escuro */
 :root:has(.tema-escuro-marker) [data-testid="stDialog"] :is(h1, h2, h3, h4),
@@ -1600,3 +1589,10 @@ div[data-testid="stDialog"] [role="dialog"] { background: var(--solid); border: 
 /* métricas nativas: fonte menor e sem cortar textos como "Indisponível" */
 [data-testid="stMetricValue"] { font-size: 1.55rem !important; }
 [data-testid="stMetricValue"] * { white-space: normal !important; overflow: visible !important; text-overflow: clip !important; }
+
+/* legenda do mapa da rota */
+.mapa-legenda { display: flex; flex-wrap: wrap; gap: 8px 18px; margin: 4px 0 8px; font-size: 13px; color: var(--text-muted); }
+.mapa-legenda i { display: inline-block; width: 10px; height: 10px; border-radius: 50%; margin-right: 6px; box-shadow: 0 0 8px currentColor; }
+.mapa-legenda b { color: var(--text-strong); font-family: var(--font-mono); }
+
+.ats-cell.hora { white-space: nowrap; font-size: 12px; padding: 0 6px; }
